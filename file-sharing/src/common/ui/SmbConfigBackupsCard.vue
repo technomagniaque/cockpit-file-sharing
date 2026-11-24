@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { describeDangerous } from "@/common/smb-safety";
 /**
  * Gestionnaire de sauvegardes locales Samba + ksmbd dans Cockpit :
  *  - création d'instantanés nommés dans /var/lib/cockpit-file-sharing/backups/
@@ -176,14 +177,30 @@ async function restoreBackup(b: SmbConfigBackupSummary) {
   busy.value = true;
   lastLog.value = [];
   try {
-    const out = await manager.restoreBackup(b.id, {
+    const restoreOpts = {
       restoreSamba: restoreSamba.value,
       restoreKsmbd: restoreKsmbd.value,
       switchToBackupBackend: switchToBackupBackend.value,
       persistAtBoot: persistAtBoot.value,
       autoBackupBeforeRestore: true,
       smbConfPath: props.smbConfPath || "/etc/samba/smb.conf",
-    });
+    };
+    let out = await manager.restoreBackup(b.id, restoreOpts);
+    // Directives qui exécutent des commandes en root : rien n'a été écrit ; confirmation explicite
+    if (!out.ok && out.dangerousDirectives?.length) {
+      busy.value = false;
+      const conf2 = await assertConfirm({
+        header: `ATTENTION : ${out.dangerousDirectives.length} directive(s) exécutent des commandes en root`,
+        body:
+          (b.reason === "uploaded" ? "Ce backup a été TÉLÉVERSÉ : il ne vient pas forcément de ce NAS.\n" : "") +
+          "Ces directives lancent des programmes sur le NAS, avec les droits root. Restaurez-les seulement si vous les reconnaissez :\n\n" +
+          describeDangerous(out.dangerousDirectives),
+        dangerous: true,
+      });
+      if (conf2.isErr()) return;
+      busy.value = true;
+      out = await manager.restoreBackup(b.id, { ...restoreOpts, allowDangerousDirectives: true });
+    }
     lastLog.value = [...out.steps, ...out.warnings.map((w) => `⚠ ${w}`)];
     if (out.ok) {
       pushNotification(

@@ -12,6 +12,15 @@ import { parseIni, serializeIni, type IniDocument, type IniSection } from "@/tab
 import { KSMBD_CONF, KSMBD_PWDDB, type RunResult } from "@/tabs/ksmbd/ksmbd-manager";
 import { ksmbdBool, ksmbdOpt, normalizeKey } from "@/tabs/ksmbd/ksmbd-params";
 import { SmbConfigBackupManager } from "./smb-config-backups";
+import {
+  describeDangerous,
+  findDangerousDirectives,
+  MAKE_WORKDIR_SCRIPT,
+  REMOVE_WORKDIR_SCRIPT,
+  STOP_AND_VERIFY_SCRIPT,
+  WORK_ROOT,
+  type DangerousDirective,
+} from "./smb-safety";
 
 export type SmbBackend = "samba" | "ksmbd";
 
@@ -334,6 +343,8 @@ export interface SmbBackendStatus {
   sambaService: "smbd.service" | "smb.service";
   sambaActive: boolean;
   sambaEnabled: boolean;
+  /** nmbd (NetBIOS) actif : à relancer si on revient sur Samba */
+  nmbdActive: boolean;
   ksmbdInstalled: boolean;
   ksmbdActive: boolean;
   ksmbdEnabled: boolean;
@@ -357,6 +368,11 @@ export interface SwitchOptions {
   smbConfPath?: string;
   /** Désactive le backup automatique préalable dans /var/lib/cockpit-file-sharing/backups (défaut: false) */
   skipAutoBackup?: boolean;
+  /**
+   * Autorise l'import d'une configuration contenant des directives qui exécutent des commandes
+   * (root preexec, *script, *command…). Par défaut : refusé, l'erreur les liste une par une.
+   */
+  allowDangerousDirectives?: boolean;
 }
 
 export interface SwitchOutcome {
@@ -368,6 +384,8 @@ export interface SwitchOutcome {
   steps: string[];
   warnings: string[];
   error?: string;
+  /** Directives dangereuses trouvées (import refusé tant qu'elles ne sont pas confirmées) */
+  dangerousDirectives?: DangerousDirective[];
 }
 
 /** Parse la sortie de `probeSmbBackends` (fonction pure, testable unitairement). */
@@ -406,6 +424,7 @@ export function parseBackendProbe(stdout: string): SmbBackendStatus {
     sambaService: kv.samba_unit === "smb.service" ? "smb.service" : "smbd.service",
     sambaActive,
     sambaEnabled: kv.samba_enabled === "1",
+    nmbdActive: kv.nmbd_active === "1",
     ksmbdInstalled: kv.ksmbd_inst === "1",
     ksmbdActive,
     ksmbdEnabled: kv.ksmbd_enabled === "1",
@@ -421,10 +440,18 @@ export function parseBackendProbe(stdout: string): SmbBackendStatus {
   };
 }
 
+interface SwitchContext {
+  steps: string[];
+  warnings: string[];
+  backupId?: string;
+  backupPath?: string;
+}
+
 export class SmbBackendSwitcher {
   constructor(private server: Server = defaultServer) {}
 
-  private run(script: string, args: string[] = []): Promise<RunResult> {
+  /** Exécute un script bash en root (surchargé dans les tests). */
+  protected run(script: string, args: string[] = []): Promise<RunResult> {
     return unwrap(
       this.server
         .execute(new BashCommand(script, args, { superuser: "try" }), false)
@@ -432,7 +459,23 @@ export class SmbBackendSwitcher {
     );
   }
 
+  /** Écrit un fichier en root (surchargé dans les tests). */
+  protected async writeFile(path: string, content: string): Promise<void> {
+    await unwrap(
+      new File(this.server, path)
+        .create(true, { superuser: "try" })
+        .andThen((f) => f.replace(content, { superuser: "try" }))
+    );
+  }
+
+  /** Fabrique de gestionnaire de backups (surchargée dans les tests). */
+  protected backupManager(): SmbConfigBackupManager {
+    return new SmbConfigBackupManager(this.server);
+  }
+
   async probe(smbConfPath: string = "/etc/samba/smb.conf"): Promise<SmbBackendStatus> {
+    // Seuls les NOMS des utilisateurs ksmbd quittent le NAS (cut -f1) : ksmbdpwd.db contient
+    // aussi les empreintes NT des mots de passe, qui ne doivent jamais aller au navigateur.
     const r = await this.run(String.raw`
 export PATH="$PATH:/usr/sbin:/sbin"
 unit="smbd.service"
@@ -443,6 +486,7 @@ echo "samba_unit=$unit"
 command -v smbd >/dev/null 2>&1 && echo "samba_inst=1" || echo "samba_inst=0"
 systemctl is-active -q "$unit" 2>/dev/null && echo "samba_active=1" || echo "samba_active=0"
 systemctl is-enabled -q "$unit" 2>/dev/null && echo "samba_enabled=1" || echo "samba_enabled=0"
+systemctl is-active -q nmbd.service 2>/dev/null && echo "nmbd_active=1" || echo "nmbd_active=0"
 { command -v ksmbd.mountd >/dev/null 2>&1 && modinfo ksmbd >/dev/null 2>&1; } && echo "ksmbd_inst=1" || echo "ksmbd_inst=0"
 { systemctl is-active -q ksmbd.service 2>/dev/null || pgrep -x ksmbd.mountd >/dev/null 2>&1; } && echo "ksmbd_active=1" || echo "ksmbd_active=0"
 systemctl is-enabled -q ksmbd.service 2>/dev/null && echo "ksmbd_enabled=1" || echo "ksmbd_enabled=0"
@@ -453,163 +497,243 @@ echo "port445=$p445"
 ws=$(systemctl show -p BindsTo --value wsdd2.service 2>/dev/null || true)
 echo "wsdd2_binds=$ws"
 echo "--samba-users"
-command -v pdbedit >/dev/null 2>&1 && pdbedit -L 2>/dev/null || true
+command -v pdbedit >/dev/null 2>&1 && pdbedit -L 2>/dev/null | cut -d: -f1 || true
 echo "--ksmbd-users"
-[ -f "$3" ] && cat -- "$3" 2>/dev/null || true
+[ -f "$3" ] && cut -d: -f1 -- "$3" 2>/dev/null || true
 `, [KSMBD_CONF, smbConfPath, KSMBD_PWDDB]);
     return parseBackendProbe(r.out);
   }
 
+  private async makeWorkDir(): Promise<string> {
+    const r = await this.run(MAKE_WORKDIR_SCRIPT, [WORK_ROOT]);
+    const dir = r.out.trim();
+    if (r.code !== 0 || !dir.startsWith(`${WORK_ROOT}/work.`)) {
+      throw new Error(`Dossier de travail privé impossible à créer : ${r.err.trim() || dir}`);
+    }
+    return dir;
+  }
+
+  private async removeWorkDir(dir: string | undefined): Promise<void> {
+    if (dir) await this.run(REMOVE_WORKDIR_SCRIPT, [dir, WORK_ROOT]);
+  }
+
+  /**
+   * Remet smb.conf et le registre Samba dans l'état d'avant l'import.
+   *   $1 smb.conf  $2 copie de smb.conf (absente si smb.conf n'existait pas)
+   *   $3 export du registre d'avant (vide si le registre était vide)  $4 horodatage
+   * Si smb.conf n'existait pas, celui créé par l'import est mis de côté (jamais supprimé).
+   */
+  private async restoreSambaConfig(
+    smbConfPath: string,
+    backupPath: string,
+    regBefore: string,
+    stamp: string
+  ): Promise<RunResult> {
+    return this.run(
+      String.raw`
+export PATH="$PATH:/usr/sbin:/sbin"
+rc=0
+if [ -f "$2" ]; then
+  cp -a -- "$2" "$1" || rc=1
+elif [ -f "$1" ]; then
+  mv -- "$1" "$1.cree-par-import-annule-$4" || rc=1
+fi
+if command -v net >/dev/null 2>&1; then
+  net conf drop || rc=1
+  if [ -s "$3" ]; then net conf import "$3" || rc=1; fi
+fi
+exit "$rc"
+`,
+      [smbConfPath, backupPath, regBefore, stamp]
+    );
+  }
+
   /**
    * Bascule proprement entre Samba et ksmbd avec :
-   *  - pré-contrôle d'installation ;
-   *  - sauvegarde horodatée + import optionnel dans le registre Samba (`net conf import`) ;
-   *  - arrêt du moteur actuel puis démarrage du moteur cible ;
-   *  - rollback automatique si le moteur cible échoue à démarrer.
+   *  - pré-contrôle d'installation et refus des directives qui exécutent des commandes ;
+   *  - sauvegarde horodatée de smb.conf ET du registre, puis import (`net conf import`) ;
+   *  - arrêt vérifié du moteur actuel (service arrêté ET port 445 libre) ;
+   *  - démarrage du moteur cible ;
+   *  - retour arrière complet si une étape échoue : smb.conf, registre, moteur d'origine
+   *    (et nmbd s'il tournait).
    */
   async switchTo(target: SmbBackend, opts: SwitchOptions): Promise<SwitchOutcome> {
     const smbConfPath = opts.smbConfPath || "/etc/samba/smb.conf";
     const status = await this.probe(smbConfPath);
     const steps: string[] = [];
     const warnings: string[] = [];
-    let backupId: string | undefined;
-    let backupPath: string | undefined;
+    const ctx: SwitchContext = { steps, warnings };
 
-    // Backup local automatique complet (Samba + ksmbd) avant toute bascule
-    if (!opts.skipAutoBackup) {
-      try {
-        const backupMgr = new SmbConfigBackupManager(this.server);
-        const fromLabel = status.activeBackend === "none" ? "inactif" : status.activeBackend;
-        const bundle = await backupMgr.createBackup({
-          name: `auto-avant-bascule-${fromLabel}-vers-${target}`,
-          reason: "auto-before-switch",
-          smbConfPath,
-        });
-        backupId = bundle.id;
-        steps.push(`Backup automatique créé : ${bundle.id}`);
-      } catch (e: any) {
+    const fail = (error: string, rolledBack = false): SwitchOutcome => ({
+      ok: false,
+      target,
+      rolledBack,
+      backupId: ctx.backupId,
+      backupPath: ctx.backupPath,
+      steps,
+      warnings,
+      error,
+    });
+
+    // Refus des directives dangereuses AVANT toute écriture
+    if (target === "samba" && opts.importConvertedConfig && !opts.allowDangerousDirectives) {
+      const danger = findDangerousDirectives(opts.importConvertedConfig);
+      if (danger.length) {
         return {
-          ok: false,
-          target,
-          rolledBack: false,
-          steps,
-          warnings,
-          error: `Backup automatique avant bascule impossible : ${e?.message ?? String(e)}`,
+          ...fail(
+            "La configuration à importer contient des directives qui exécutent des commandes en root. " +
+              "Import refusé ; confirmez-les explicitement pour continuer :\n" +
+              describeDangerous(danger)
+          ),
+          dangerousDirectives: danger,
         };
       }
     }
 
-    if (target === "samba") {
-      if (!status.sambaInstalled) {
-        return {
-          ok: false,
-          target,
-          rolledBack: false,
-          steps,
-          warnings,
-          error: "Samba (smbd) n'est pas installé sur cette machine. Installez-le d'abord (apt install samba).",
-        };
+    // Backup local automatique complet (Samba + ksmbd) avant toute bascule
+    if (!opts.skipAutoBackup) {
+      try {
+        const fromLabel = status.activeBackend === "none" ? "inactif" : status.activeBackend;
+        const bundle = await this.backupManager().createBackup({
+          name: `auto-avant-bascule-${fromLabel}-vers-${target}`,
+          reason: "auto-before-switch",
+          smbConfPath,
+        });
+        ctx.backupId = bundle.id;
+        steps.push(`Backup automatique créé : ${bundle.id}`);
+      } catch (e: any) {
+        return fail(`Backup automatique avant bascule impossible : ${e?.message ?? String(e)}`);
       }
-      if (status.missingSambaUsers.length) {
-        warnings.push(
-          `Utilisateurs présents dans ksmbd mais absents de Samba : ${status.missingSambaUsers.join(", ")}. Créez leur mot de passe avec « smbpasswd -a ${status.missingSambaUsers[0]} » (ou via le bouton Mots de passe Samba).`
-        );
-      }
+    }
 
+    if (target === "samba") return this.switchToSamba(status, opts, smbConfPath, ctx, fail);
+    return this.switchToKsmbd(status, opts, ctx, fail);
+  }
+
+  private async switchToSamba(
+    status: SmbBackendStatus,
+    opts: SwitchOptions,
+    smbConfPath: string,
+    ctx: SwitchContext,
+    fail: (error: string, rolledBack?: boolean) => SwitchOutcome
+  ): Promise<SwitchOutcome> {
+    const { steps, warnings } = ctx;
+    if (!status.sambaInstalled) {
+      return fail("Samba (smbd) n'est pas installé sur cette machine. Installez-le d'abord (apt install samba).");
+    }
+    if (status.missingSambaUsers.length) {
+      warnings.push(
+        `Utilisateurs présents dans ksmbd mais absents de Samba : ${status.missingSambaUsers.join(", ")}. Créez leur mot de passe avec « smbpasswd -a ${status.missingSambaUsers[0]} » (ou via le bouton Mots de passe Samba).`
+      );
+    }
+
+    let workDir: string | undefined;
+    let configChanged = false;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backupPath = `${smbConfPath}.bak-${stamp}`;
+    let regBefore = "";
+
+    const undoConfig = async (): Promise<boolean> => {
+      if (!configChanged) return true;
+      const r = await this.restoreSambaConfig(smbConfPath, backupPath, regBefore, stamp);
+      if (r.code === 0) {
+        steps.push(`Retour arrière : ${smbConfPath} et registre Samba remis dans leur état d'avant l'import.`);
+        return true;
+      }
+      warnings.push(
+        `Retour arrière de la configuration INCOMPLET : ${r.err.trim()}. Restaurez le backup ${ctx.backupId ?? backupPath} depuis la carte Backups.`
+      );
+      return false;
+    };
+
+    try {
       // Import optionnel de la configuration convertie depuis ksmbd.conf dans le registre Samba
       if (opts.importConvertedConfig) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        backupPath = `${smbConfPath}.bak-${stamp}`;
-        const tmpConf = `/tmp/cockpit-file-sharing-samba-${stamp}.conf`;
+        workDir = await this.makeWorkDir();
+        regBefore = `${workDir}/registre-avant.conf`;
+        const importFile = `${workDir}/import.conf`;
+
         const bak = await this.run(
-          'mkdir -p -- "$(dirname -- "$1")" && { [ ! -f "$1" ] || cp -a -- "$1" "$2"; }',
-          [smbConfPath, backupPath]
+          String.raw`
+export PATH="$PATH:/usr/sbin:/sbin"
+set -e
+mkdir -p -- "$(dirname -- "$1")"
+if [ -f "$1" ]; then cp -a -- "$1" "$2"; fi
+: > "$3"
+if command -v net >/dev/null 2>&1; then net conf list > "$3"; fi
+`,
+          [smbConfPath, backupPath, regBefore]
         );
         if (bak.code !== 0) {
-          return {
-            ok: false,
-            target,
-            rolledBack: false,
-            steps,
-            warnings,
-            error: `Sauvegarde de ${smbConfPath} impossible : ${bak.err.trim()}`,
-          };
+          return fail(`Sauvegarde de ${smbConfPath} ou du registre impossible : ${bak.err.trim()}`);
         }
-        steps.push(`Sauvegarde créée : ${backupPath}`);
+        ctx.backupPath = backupPath;
+        steps.push(`Sauvegarde créée : ${backupPath} (et export du registre Samba).`);
 
-        const tmpFile = new File(this.server, tmpConf);
-        await unwrap(tmpFile.create(true, { superuser: "try" }).andThen((f) => f.replace(opts.importConvertedConfig!, { superuser: "try" })));
+        await this.writeFile(importFile, opts.importConvertedConfig);
 
         // Vérifie la syntaxe avec testparm avant de toucher au registre ou aux services
-        const tp = await this.run('command -v testparm >/dev/null && testparm -s --suppress-prompt "$1" >/dev/null', [tmpConf]);
+        const tp = await this.run(
+          'export PATH="$PATH:/usr/sbin:/sbin"; command -v testparm >/dev/null || { echo "testparm introuvable" >&2; exit 1; }; testparm -s --suppress-prompt "$1" >/dev/null',
+          [importFile]
+        );
         if (tp.code !== 0) {
-          await this.run('rm -f -- "$1"', [tmpConf]);
-          return {
-            ok: false,
-            target,
-            rolledBack: false,
-            backupPath,
-            steps,
-            warnings,
-            error: `La configuration Samba générée a été rejetée par testparm : ${tp.err.trim() || tp.out.trim()}`,
-          };
+          return fail(`La configuration Samba générée a été rejetée par testparm : ${tp.err.trim() || tp.out.trim()}`);
         }
 
-        // Assure include = registry dans smb.conf et importe dans net conf
+        // À partir d'ici, smb.conf et le registre changent : tout échec déclenche undoConfig().
+        configChanged = true;
         const imp = await this.run(
           String.raw`
+export PATH="$PATH:/usr/sbin:/sbin"
 set -e
 if [ ! -f "$1" ] || ! grep -Eiq '^[[:space:]]*include[[:space:]]*=[[:space:]]*registry' "$1"; then
   printf '[global]\n\tinclude = registry\n' > "$1"
+  echo "SMBCONF_REPLACED=1"
 fi
 net conf import "$2"
-rm -f -- "$2"
 `,
-          [smbConfPath, tmpConf]
+          [smbConfPath, importFile]
         );
         if (imp.code !== 0) {
-          await this.run('rm -f -- "$1"', [tmpConf]);
-          return {
-            ok: false,
-            target,
-            rolledBack: false,
-            backupPath,
-            steps,
-            warnings,
-            error: `Échec de net conf import : ${imp.err.trim() || imp.out.trim()}`,
-          };
+          const undone = await undoConfig();
+          return fail(`Échec de net conf import : ${imp.err.trim() || imp.out.trim()}`, undone);
+        }
+        if (imp.out.includes("SMBCONF_REPLACED=1")) {
+          warnings.push(
+            `${smbConfPath} ne contenait pas « include = registry » : il a été remplacé par une configuration qui lit le registre. L'ancien fichier est conservé dans ${backupPath}.`
+          );
         }
         steps.push("Configuration convertie importée dans le registre Samba (net conf import).");
       }
 
-      // Arrêt ksmbd puis démarrage Samba (avec rollback automatique si Samba échoue)
+      // Arrêt vérifié de ksmbd (service arrêté ET port 445 libre) avant de démarrer Samba
       const wasKsmbdActive = status.ksmbdActive;
       if (wasKsmbdActive) {
-        const stop = await this.run('systemctl stop ksmbd.service; command -v ksmbd.control >/dev/null && ksmbd.control --shutdown 2>/dev/null || true');
+        const stop = await this.run(STOP_AND_VERIFY_SCRIPT, ["ksmbd.service"]);
         if (stop.code !== 0) {
-          warnings.push(`Arrêt ksmbd : ${stop.err.trim()}`);
-        } else {
-          steps.push("Service ksmbd.service arrêté.");
+          const undone = await undoConfig();
+          const rb = await this.run("systemctl start ksmbd.service");
+          if (rb.code === 0) steps.push("ksmbd.service maintenu ou relancé.");
+          return fail(`Arrêt de ksmbd impossible, Samba n'a pas été démarré : ${stop.err.trim()}`, undone && rb.code === 0);
         }
+        steps.push("Service ksmbd.service arrêté (port 445 libre).");
       }
 
       const start = await this.run('systemctl start "$1"', [status.sambaService]);
       if (start.code !== 0) {
-        let rolledBack = false;
+        const undone = await undoConfig();
+        let restarted = !wasKsmbdActive;
         if (wasKsmbdActive) {
           const rb = await this.run("systemctl start ksmbd.service");
-          rolledBack = rb.code === 0;
-          if (rolledBack) steps.push("Rollback automatique : ksmbd.service redémarré.");
+          restarted = rb.code === 0;
+          if (restarted) steps.push("Retour arrière : ksmbd.service redémarré.");
+          else warnings.push(`ksmbd.service n'a pas pu être relancé : ${rb.err.trim()}`);
         }
-        return {
-          ok: false,
-          target,
-          rolledBack,
-          backupPath,
-          steps,
-          warnings,
-          error: `Échec du démarrage de ${status.sambaService} : ${start.err.trim() || start.out.trim()}`,
-        };
+        return fail(
+          `Échec du démarrage de ${status.sambaService} : ${start.err.trim() || start.out.trim()}`,
+          undone && restarted
+        );
       }
       steps.push(`Service ${status.sambaService} démarré sur le port 445.`);
 
@@ -620,29 +744,27 @@ rm -f -- "$2"
       if (status.wsdd2BoundTo.includes("ksmbd.service")) {
         warnings.push("wsdd2.service est lié (BindsTo=) à ksmbd.service : il a été arrêté pendant le test Samba (repartira automatiquement au retour sur ksmbd).");
       }
-      return { ok: true, target, rolledBack: false, backupId, backupPath, steps, warnings };
+      return { ok: true, target: "samba", rolledBack: false, backupId: ctx.backupId, backupPath: ctx.backupPath, steps, warnings };
+    } catch (e: any) {
+      const undone = await undoConfig();
+      return fail(`Erreur inattendue pendant la bascule : ${e?.message ?? String(e)}`, undone && configChanged);
+    } finally {
+      await this.removeWorkDir(workDir);
     }
+  }
 
-    // -------------------------------------------------------------- target === "ksmbd"
+  private async switchToKsmbd(
+    status: SmbBackendStatus,
+    opts: SwitchOptions,
+    ctx: SwitchContext,
+    fail: (error: string, rolledBack?: boolean) => SwitchOutcome
+  ): Promise<SwitchOutcome> {
+    const { steps, warnings } = ctx;
     if (!status.ksmbdInstalled) {
-      return {
-        ok: false,
-        target,
-        rolledBack: false,
-        steps,
-        warnings,
-        error: "ksmbd (module noyau ou ksmbd-tools) n'est pas installé sur cette machine.",
-      };
+      return fail("ksmbd (module noyau ou ksmbd-tools) n'est pas installé sur cette machine.");
     }
     if (!status.ksmbdConfExists) {
-      return {
-        ok: false,
-        target,
-        rolledBack: false,
-        steps,
-        warnings,
-        error: `${KSMBD_CONF} est introuvable. Générez-le d'abord via l'onglet Conversion Samba → ksmbd.`,
-      };
+      return fail(`${KSMBD_CONF} est introuvable. Générez-le d'abord via l'onglet Conversion Samba → ksmbd.`);
     }
     if (status.missingKsmbdUsers.length) {
       warnings.push(
@@ -651,27 +773,41 @@ rm -f -- "$2"
     }
 
     const wasSambaActive = status.sambaActive;
+    const wasNmbdActive = status.nmbdActive;
+
+    const restartSamba = async (): Promise<boolean> => {
+      if (!wasSambaActive) return true;
+      const rb = await this.run('systemctl start "$1"', [status.sambaService]);
+      if (rb.code !== 0) {
+        warnings.push(`${status.sambaService} n'a pas pu être relancé : ${rb.err.trim()}`);
+        return false;
+      }
+      steps.push(`Retour arrière : ${status.sambaService} redémarré.`);
+      if (wasNmbdActive) {
+        const nb = await this.run("systemctl start nmbd.service");
+        if (nb.code === 0) steps.push("Retour arrière : nmbd.service redémarré.");
+        else warnings.push(`nmbd.service n'a pas pu être relancé : ${nb.err.trim()}`);
+      }
+      return true;
+    };
+
     if (wasSambaActive) {
-      await this.run('systemctl stop "$1"; systemctl stop nmbd.service 2>/dev/null || true', [status.sambaService]);
-      steps.push(`Service ${status.sambaService} arrêté.`);
+      const stop = await this.run(STOP_AND_VERIFY_SCRIPT, [status.sambaService]);
+      if (stop.code !== 0) {
+        const rb = await restartSamba();
+        return fail(`Arrêt de ${status.sambaService} impossible, ksmbd n'a pas été démarré : ${stop.err.trim()}`, rb);
+      }
+      steps.push(`Service ${status.sambaService} arrêté (port 445 libre).`);
+      if (wasNmbdActive) {
+        await this.run("systemctl stop nmbd.service");
+        steps.push("Service nmbd.service arrêté (NetBIOS).");
+      }
     }
 
     const start = await this.run("systemctl start ksmbd.service");
     if (start.code !== 0) {
-      let rolledBack = false;
-      if (wasSambaActive) {
-        const rb = await this.run('systemctl start "$1"', [status.sambaService]);
-        rolledBack = rb.code === 0;
-        if (rolledBack) steps.push(`Rollback automatique : ${status.sambaService} redémarré.`);
-      }
-      return {
-        ok: false,
-        target,
-        rolledBack,
-        steps,
-        warnings,
-        error: `Échec du démarrage de ksmbd.service : ${start.err.trim() || start.out.trim()}`,
-      };
+      const rb = await restartSamba();
+      return fail(`Échec du démarrage de ksmbd.service : ${start.err.trim() || start.out.trim()}`, wasSambaActive && rb);
     }
     steps.push("Service ksmbd.service démarré sur le port 445.");
 
@@ -683,6 +819,6 @@ rm -f -- "$2"
       await this.run("systemctl restart wsdd2.service 2>/dev/null || true");
       steps.push("wsdd2.service relancé avec ksmbd.");
     }
-    return { ok: true, target, rolledBack: false, backupId, steps, warnings };
+    return { ok: true, target: "ksmbd", rolledBack: false, backupId: ctx.backupId, steps, warnings };
   }
 }

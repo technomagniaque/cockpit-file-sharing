@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { describeDangerous } from "@/common/smb-safety";
 /**
  * Import d'une sauvegarde XigmaNAS / NAS4Free (XML non compressé, non chiffré)
  * directement dans la configuration Samba (registre net conf).
@@ -58,9 +59,20 @@ async function applyToSamba() {
       "Les sections existantes portant le même nom seront remplacées.",
     dangerous: true,
   });
-  conf.map(() => {
-    emit("importSmbConf", result.value!.text);
-  });
+  if (conf.isErr()) return;
+  // Directives qui exécutent des commandes en root : seconde confirmation qui les nomme toutes
+  const danger = result.value.dangerousDirectives;
+  if (danger.length) {
+    const conf2 = await assertConfirm({
+      header: `ATTENTION : ${danger.length} directive(s) exécutent des commandes en root`,
+      body:
+        "Ces directives lancent des programmes sur le NAS, avec les droits root. Importez-les seulement si vous les reconnaissez :\n\n" +
+        describeDangerous(danger),
+      dangerous: true,
+    });
+    if (conf2.isErr()) return;
+  }
+  emit("importSmbConf", result.value.text);
 }
 
 function downloadSmbConf() {
@@ -79,6 +91,7 @@ const levelClass: Record<string, string> = {
   converted: "text-warning",
   warning: "text-warning",
   dropped: "text-danger",
+  danger: "text-danger font-bold",
 };
 </script>
 

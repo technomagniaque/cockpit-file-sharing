@@ -9,6 +9,15 @@
 import { BashCommand, File, server as defaultServer, unwrap, type Server } from "@45drives/houston-common-lib";
 import { KSMBD_CONF, type RunResult } from "@/tabs/ksmbd/ksmbd-manager";
 import type { SmbBackend } from "./smb-backend-switcher";
+import {
+  describeDangerous,
+  findDangerousDirectives,
+  MAKE_WORKDIR_SCRIPT,
+  REMOVE_WORKDIR_SCRIPT,
+  STOP_VERIFY_FN,
+  WORK_ROOT,
+  type DangerousDirective,
+} from "./smb-safety";
 
 export const BACKUPS_DIR = "/var/lib/cockpit-file-sharing/backups";
 export const BACKUP_SCHEMA_VERSION = 1 as const;
@@ -65,6 +74,11 @@ export interface RestoreBackupOptions {
   /** Crée automatiquement un backup de l'état courant avant restauration (défaut: true) */
   autoBackupBeforeRestore?: boolean;
   smbConfPath?: string;
+  /**
+   * Autorise la restauration de directives qui exécutent des commandes (root preexec, *script…).
+   * Par défaut : refusé ; RestoreOutcome.dangerousDirectives liste ce qu'il faut confirmer.
+   */
+  allowDangerousDirectives?: boolean;
 }
 
 export interface RestoreOutcome {
@@ -76,6 +90,8 @@ export interface RestoreOutcome {
   steps: string[];
   warnings: string[];
   error?: string;
+  /** Directives dangereuses trouvées (restauration refusée tant qu'elles ne sont pas confirmées) */
+  dangerousDirectives?: DangerousDirective[];
 }
 
 const SAFE_ID_RE = /^[A-Za-z0-9._-]{1,120}$/;
@@ -264,7 +280,8 @@ export class SmbConfigBackupManager {
     public readonly backupsDir: string = BACKUPS_DIR
   ) {}
 
-  private run(script: string, args: string[] = []): Promise<RunResult> {
+  /** Exécute un script bash en root (surchargé dans les tests). */
+  protected run(script: string, args: string[] = []): Promise<RunResult> {
     return unwrap(
       this.server
         .execute(new BashCommand(script, args, { superuser: "try" }), false)
@@ -277,6 +294,28 @@ export class SmbConfigBackupManager {
       throw new Error(`Identifiant de backup invalide : ${id}`);
     }
     return `${this.backupsDir}/${id}.json`;
+  }
+
+  /** Écrit un fichier en root (surchargé dans les tests). */
+  protected async writeFile(path: string, content: string): Promise<void> {
+    await unwrap(
+      new File(this.server, path)
+        .create(true, { superuser: "try" })
+        .andThen((f) => f.replace(content, { superuser: "try" }))
+    );
+  }
+
+  private async makeWorkDir(): Promise<string> {
+    const r = await this.run(MAKE_WORKDIR_SCRIPT, [WORK_ROOT]);
+    const dir = r.out.trim();
+    if (r.code !== 0 || !dir.startsWith(`${WORK_ROOT}/work.`)) {
+      throw new Error(`Dossier de travail privé impossible à créer : ${r.err.trim() || dir}`);
+    }
+    return dir;
+  }
+
+  private async removeWorkDir(dir: string | undefined): Promise<void> {
+    if (dir) await this.run(REMOVE_WORKDIR_SCRIPT, [dir, WORK_ROOT]);
   }
 
   private async writeBundleAtomic(bundle: SmbConfigBackupBundle): Promise<void> {
@@ -480,10 +519,12 @@ PY
 
   /**
    * Restaure un backup local sur le NAS :
-   *  1. Crée automatiquement un backup de sécurité avant toute écriture (si activé).
-   *  2. Valide la configuration Samba avec testparm avant d'écrire.
-   *  3. Applique Samba (smb.conf + registre net conf) et/ou ksmbd.conf.
-   *  4. Recharge le moteur actif ou bascule vers le moteur du backup (avec rollback auto si échec).
+   *  1. Refuse les directives qui exécutent des commandes (root preexec, *script…) sauf accord explicite.
+   *  2. Crée automatiquement un backup de sécurité avant toute écriture (si activé).
+   *  3. Valide smb.conf ET le registre avec testparm avant d'écrire.
+   *  4. Applique Samba (smb.conf + registre net conf) et/ou ksmbd.conf.
+   *  5. Recharge le moteur actif ou bascule vers le moteur du backup (arrêt vérifié, port 445 libre).
+   *  6. En cas d'échec après une écriture : retour automatique au backup de sécurité.
    */
   async restoreBackup(id: string, opts: RestoreBackupOptions): Promise<RestoreOutcome> {
     const steps: string[] = [];
@@ -501,6 +542,28 @@ PY
         warnings,
         error: "Sélectionnez au moins Samba ou ksmbd à restaurer.",
       };
+    }
+
+    // 1. Directives dangereuses : refus AVANT toute écriture, avec la liste complète
+    if (opts.restoreSamba && !opts.allowDangerousDirectives) {
+      const danger = [
+        ...findDangerousDirectives(bundle.samba.smbConf),
+        ...findDangerousDirectives(bundle.samba.registryConf),
+      ];
+      if (danger.length) {
+        return {
+          ok: false,
+          backupId: id,
+          rolledBack: false,
+          steps,
+          warnings,
+          dangerousDirectives: danger,
+          error:
+            "Ce backup contient des directives Samba qui exécutent des commandes en root. " +
+            "Restauration refusée tant qu'elles ne sont pas confirmées une par une :\n" +
+            describeDangerous(danger),
+        };
+      }
     }
 
     let preRestoreBackupId: string | undefined;
@@ -526,66 +589,77 @@ PY
       }
     }
 
-    // -------------------------------------------------------------- Restauration Samba
-    if (opts.restoreSamba) {
-      const hasSamba = bundle.samba.smbConf !== null || bundle.samba.registryConf !== null;
-      if (!hasSamba) {
-        warnings.push("Ce backup ne contient aucune configuration Samba : section Samba ignorée.");
-      } else {
-        const stamp = Date.now();
-        const tmpReg = `/tmp/cockpit-file-sharing-restore-reg-${stamp}.conf`;
-        const tmpSmb = `/tmp/cockpit-file-sharing-restore-smb-${stamp}.conf`;
-
+    let written = false;
+    /** Échec : si quelque chose a déjà été écrit, revient automatiquement au backup de sécurité. */
+    const failure = async (error: string): Promise<RestoreOutcome> => {
+      let rolledBack = false;
+      if (written && preRestoreBackupId) {
         try {
-          // Validation testparm préalable sur le registre ou smb.conf
-          if (bundle.samba.registryConf && bundle.samba.registryConf.trim()) {
-            await unwrap(
-              new File(this.server, tmpReg)
-                .create(true, { superuser: "try" })
-                .andThen((f) => f.replace(bundle.samba.registryConf!, { superuser: "try" }))
-            );
-            const tp = await this.run(
-              'if command -v testparm >/dev/null 2>&1; then testparm -s --suppress-prompt "$1" >/dev/null; fi',
-              [tmpReg]
-            );
+          const back = await this.restoreBackup(preRestoreBackupId, {
+            restoreSamba: opts.restoreSamba,
+            restoreKsmbd: opts.restoreKsmbd,
+            switchToBackupBackend: false,
+            persistAtBoot: false,
+            autoBackupBeforeRestore: false,
+            allowDangerousDirectives: true, // état précédent de CETTE machine
+            smbConfPath,
+          });
+          rolledBack = back.ok;
+          if (back.ok) steps.push(`Retour automatique au backup de sécurité ${preRestoreBackupId} effectué.`);
+          else warnings.push(`Retour automatique au backup ${preRestoreBackupId} échoué : ${back.error}`);
+        } catch (e: any) {
+          warnings.push(`Retour automatique au backup ${preRestoreBackupId} échoué : ${e?.message ?? String(e)}`);
+        }
+      } else if (written) {
+        warnings.push("Aucun backup de sécurité n'a été pris : la configuration peut être à moitié restaurée.");
+      }
+      return { ok: false, backupId: id, preRestoreBackupId, rolledBack, steps, warnings, error };
+    };
+
+    let workDir: string | undefined;
+    try {
+      workDir = await this.makeWorkDir();
+
+      // -------------------------------------------------------------- Restauration Samba
+      if (opts.restoreSamba) {
+        const hasSamba = bundle.samba.smbConf !== null || bundle.samba.registryConf !== null;
+        if (!hasSamba) {
+          warnings.push("Ce backup ne contient aucune configuration Samba : section Samba ignorée.");
+        } else {
+          const tmpReg = `${workDir}/registre.conf`;
+          const tmpSmb = `${workDir}/smb.conf`;
+          const hasReg = !!bundle.samba.registryConf && !!bundle.samba.registryConf.trim();
+
+          // Validation testparm des DEUX fichiers avant toute écriture
+          const tpScript =
+            'export PATH="$PATH:/usr/sbin:/sbin"; command -v testparm >/dev/null || { echo "testparm introuvable" >&2; exit 1; }; testparm -s --suppress-prompt "$1" >/dev/null';
+          if (hasReg) {
+            await this.writeFile(tmpReg, bundle.samba.registryConf!);
+            const tp = await this.run(tpScript, [tmpReg]);
             if (tp.code !== 0) {
-              return {
-                ok: false,
-                backupId: id,
-                preRestoreBackupId,
-                rolledBack: false,
-                steps,
-                warnings,
-                error: `Configuration Samba (registre) rejetée par testparm : ${tp.err.trim() || tp.out.trim()}`,
-              };
+              return failure(`Configuration Samba (registre) rejetée par testparm : ${tp.err.trim() || tp.out.trim()}`);
+            }
+          }
+          if (bundle.samba.smbConf !== null) {
+            await this.writeFile(tmpSmb, bundle.samba.smbConf);
+            const tp = await this.run(tpScript, [tmpSmb]);
+            if (tp.code !== 0) {
+              return failure(`${smbConfPath} du backup rejeté par testparm : ${tp.err.trim() || tp.out.trim()}`);
             }
           }
 
           if (bundle.samba.smbConf !== null) {
-            await unwrap(
-              new File(this.server, tmpSmb)
-                .create(true, { superuser: "try" })
-                .andThen((f) => f.replace(bundle.samba.smbConf!, { superuser: "try" }))
-            );
+            written = true;
             const mv = await this.run(
               'mkdir -p -- "$(dirname -- "$2")" && chmod 0644 -- "$1" && mv -f -- "$1" "$2"',
               [tmpSmb, smbConfPath]
             );
-            if (mv.code !== 0) {
-              return {
-                ok: false,
-                backupId: id,
-                preRestoreBackupId,
-                rolledBack: false,
-                steps,
-                warnings,
-                error: `Restauration de ${smbConfPath} échouée : ${mv.err.trim()}`,
-              };
-            }
+            if (mv.code !== 0) return failure(`Restauration de ${smbConfPath} échouée : ${mv.err.trim()}`);
             steps.push(`Fichier ${smbConfPath} restauré.`);
           }
 
           if (bundle.samba.registryConf !== null) {
+            written = true;
             const imp = await this.run(
               String.raw`
 set -e
@@ -598,64 +672,41 @@ if [ ! -f "$1" ] || ! grep -Eiq '^[[:space:]]*include[[:space:]]*=[[:space:]]*re
     printf '[global]\n\tinclude = registry\n' > "$1"
   fi
 fi
-net conf drop || true
+net conf drop
 if [ -n "$2" ] && [ -s "$2" ]; then
   net conf import "$2"
 fi
 `,
-              [smbConfPath, bundle.samba.registryConf.trim() ? tmpReg : ""]
+              [smbConfPath, hasReg ? tmpReg : ""]
             );
             if (imp.code !== 0) {
-              return {
-                ok: false,
-                backupId: id,
-                preRestoreBackupId,
-                rolledBack: false,
-                steps,
-                warnings,
-                error: `Restauration du registre Samba (net conf import) échouée : ${imp.err.trim() || imp.out.trim()}`,
-              };
+              return failure(`Restauration du registre Samba (net conf import) échouée : ${imp.err.trim() || imp.out.trim()}`);
             }
             steps.push("Registre Samba (net conf) restauré.");
           }
-        } finally {
-          await this.run('rm -f -- "$1" "$2"', [tmpReg, tmpSmb]);
         }
       }
-    }
 
-    // -------------------------------------------------------------- Restauration ksmbd
-    if (opts.restoreKsmbd) {
-      if (bundle.ksmbd.ksmbdConf === null) {
-        warnings.push("Ce backup ne contient pas de ksmbd.conf : section ksmbd ignorée.");
-      } else {
-        const tmpK = `/tmp/cockpit-file-sharing-restore-ksmbd-${Date.now()}.conf`;
-        try {
-          await unwrap(
-            new File(this.server, tmpK)
-              .create(true, { superuser: "try" })
-              .andThen((f) => f.replace(bundle.ksmbd.ksmbdConf, { superuser: "try" }))
-          );
+      // -------------------------------------------------------------- Restauration ksmbd
+      if (opts.restoreKsmbd) {
+        if (bundle.ksmbd.ksmbdConf === null) {
+          warnings.push("Ce backup ne contient pas de ksmbd.conf : section ksmbd ignorée.");
+        } else {
+          const tmpK = `${workDir}/ksmbd.conf`;
+          await this.writeFile(tmpK, bundle.ksmbd.ksmbdConf);
+          written = true;
           const mv = await this.run(
             'mkdir -p -- "$(dirname -- "$2")" && chmod 0644 -- "$1" && mv -f -- "$1" "$2"',
             [tmpK, ksmbdConfPath]
           );
-          if (mv.code !== 0) {
-            return {
-              ok: false,
-              backupId: id,
-              preRestoreBackupId,
-              rolledBack: false,
-              steps,
-              warnings,
-              error: `Restauration de ${ksmbdConfPath} échouée : ${mv.err.trim()}`,
-            };
-          }
+          if (mv.code !== 0) return failure(`Restauration de ${ksmbdConfPath} échouée : ${mv.err.trim()}`);
           steps.push(`Fichier ${ksmbdConfPath} restauré.`);
-        } finally {
-          await this.run('rm -f -- "$1"', [tmpK]);
         }
       }
+    } catch (e: any) {
+      return failure(`Erreur inattendue pendant la restauration : ${e?.message ?? String(e)}`);
+    } finally {
+      await this.removeWorkDir(workDir);
     }
 
     // -------------------------------------------------------------- Bascule ou rechargement du moteur
@@ -668,6 +719,7 @@ fi
       const sw = await this.run(
         String.raw`
 export PATH="$PATH:/usr/sbin:/sbin"
+` + STOP_VERIFY_FN + String.raw`
 target="$1"
 persist="$2"
 unit="smbd.service"
@@ -677,12 +729,13 @@ if systemctl list-unit-files smb.service 2>/dev/null | grep -q '^smb\.service'; 
   fi
 fi
 was_samba=0; systemctl is-active --quiet "$unit" 2>/dev/null && was_samba=1
+was_nmbd=0; systemctl is-active --quiet nmbd.service 2>/dev/null && was_nmbd=1
 was_ksmbd=0; systemctl is-active --quiet ksmbd.service 2>/dev/null && was_ksmbd=1
 
 if [ "$target" = "samba" ]; then
-  if [ "$was_ksmbd" = 1 ]; then
-    systemctl stop ksmbd.service || true
-    command -v ksmbd.control >/dev/null 2>&1 && ksmbd.control --shutdown 2>/dev/null || true
+  if [ "$was_ksmbd" = 1 ] && ! stop_verify ksmbd.service; then
+    systemctl start ksmbd.service 2>/dev/null && echo "ROLLED_BACK=1"
+    exit 1
   fi
   if ! systemctl restart "$unit"; then
     if [ "$was_ksmbd" = 1 ]; then
@@ -697,12 +750,17 @@ if [ "$target" = "samba" ]; then
   echo "STARTED=$unit"
 else
   if [ "$was_samba" = 1 ]; then
-    systemctl stop "$unit" || true
-    systemctl stop nmbd.service 2>/dev/null || true
+    if ! stop_verify "$unit"; then
+      systemctl start "$unit" 2>/dev/null && echo "ROLLED_BACK=1"
+      [ "$was_nmbd" = 1 ] && systemctl start nmbd.service 2>/dev/null
+      exit 1
+    fi
+    [ "$was_nmbd" = 1 ] && systemctl stop nmbd.service 2>/dev/null
   fi
   if ! systemctl restart ksmbd.service; then
     if [ "$was_samba" = 1 ]; then
       systemctl start "$unit" 2>/dev/null && echo "ROLLED_BACK=1"
+      [ "$was_nmbd" = 1 ] && systemctl start nmbd.service 2>/dev/null
     fi
     exit 1
   fi
@@ -719,6 +777,10 @@ fi
       if (sw.code !== 0) {
         const rolledBack = sw.out.includes("ROLLED_BACK=1");
         if (rolledBack) steps.push("Rollback automatique du moteur SMB précédent effectué.");
+        warnings.push(
+          `La configuration du backup est appliquée mais le moteur ${targetBackend} n'a pas démarré. ` +
+            (preRestoreBackupId ? `Pour revenir à l'état d'avant, restaurez ${preRestoreBackupId}.` : "")
+        );
         return {
           ok: false,
           backupId: id,
@@ -750,12 +812,14 @@ if systemctl list-unit-files smb.service 2>/dev/null | grep -q '^smb\.service'; 
     unit="smb.service"
   fi
 fi
+rc=0
 if systemctl is-active --quiet "$unit" 2>/dev/null; then
-  systemctl reload-or-restart "$unit" && echo "RELOADED=$unit"
+  if systemctl reload-or-restart "$unit"; then echo "RELOADED=$unit"; else rc=1; fi
 fi
 if systemctl is-active --quiet ksmbd.service 2>/dev/null; then
-  systemctl restart ksmbd.service && echo "RELOADED=ksmbd.service"
+  if systemctl restart ksmbd.service; then echo "RELOADED=ksmbd.service"; else rc=1; fi
 fi
+exit "$rc"
 `);
     if (rel.code !== 0) {
       warnings.push(`Rechargement du service actif : ${rel.err.trim() || rel.out.trim()}`);

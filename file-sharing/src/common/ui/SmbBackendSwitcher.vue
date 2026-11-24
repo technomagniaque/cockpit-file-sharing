@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { describeDangerous } from "@/common/smb-safety";
 /**
  * Panneau de bascule sécurisée Samba (smbd) ↔ ksmbd (noyau Linux) sur le port 445.
  * Affiche le moteur actif, les comptes manquants entre tdbsam et ksmbdpwd.db,
@@ -97,11 +98,24 @@ async function doSwitch(target: SmbBackend) {
       }
     }
 
-    const res = await switcher.switchTo(target, {
+    const switchOpts = {
       persistAtBoot: persistAtBoot.value,
       importConvertedConfig,
       smbConfPath: props.smbConfPath || "/etc/samba/smb.conf",
-    });
+    };
+    let res = await switcher.switchTo(target, switchOpts);
+    // Directives qui exécutent des commandes en root : rien n'a été modifié ; confirmation explicite
+    if (!res.ok && res.dangerousDirectives?.length) {
+      const conf2 = await assertConfirm({
+        header: `ATTENTION : ${res.dangerousDirectives.length} directive(s) exécutent des commandes en root`,
+        body:
+          "La configuration convertie depuis ksmbd.conf contient des directives qui lancent des programmes sur le NAS, avec les droits root. Continuez seulement si vous les reconnaissez :\n\n" +
+          describeDangerous(res.dangerousDirectives),
+        dangerous: true,
+      });
+      if (conf2.isErr()) return;
+      res = await switcher.switchTo(target, { ...switchOpts, allowDangerousDirectives: true });
+    }
     lastLog.value = [...res.steps, ...res.warnings.map((w) => `⚠ ${w}`)];
     if (res.ok) {
       pushNotification(

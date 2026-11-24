@@ -10,6 +10,24 @@
 import { serializeIni, type IniDocument, type IniSection } from "@/tabs/ksmbd/ini";
 import { normalizeSambaKey } from "./samba-params";
 
+import { dangerousReason, findDangerousDirectives, type DangerousDirective } from "@/common/smb-safety";
+
+/**
+ * Nom de partage Samba valide : non vide, sans espace en bordure, sans caractère de contrôle
+ * ni crochet (qui casserait la section), sans les caractères refusés par Windows, unique.
+ */
+export function sambaShareNameError(name: string, existing: string[] = []): string | undefined {
+  if (!name.trim()) return "nom vide";
+  if (name !== name.trim()) return "espace au début ou à la fin";
+  // eslint-disable-next-line no-control-regex
+  const bad = /[\x00-\x1f\x7f[\]\\/:*?"<>|;=]/.exec(name);
+  if (bad) return `caractère interdit ${JSON.stringify(bad[0])}`;
+  const low = name.toLowerCase();
+  if (low === "global") return "« global » est réservé";
+  if (existing.some((e) => e.toLowerCase() === low)) return "nom déjà utilisé (casse ignorée)";
+  return undefined;
+}
+
 export interface XigmaNasImportOptions {
   /** Remplace un préfixe de chemin FreeBSD (ex. "/mnt") par le chemin Linux (ex. "") */
   stripPathPrefix: string;
@@ -33,7 +51,8 @@ export interface XigmaNasReportLine {
   tag: string;
   value?: string;
   mapped?: string;
-  level: "info" | "converted" | "warning" | "dropped";
+  /** danger : directive qui exécute une commande en root, à confirmer explicitement */
+  level: "info" | "converted" | "warning" | "dropped" | "danger";
   note: string;
 }
 
@@ -44,6 +63,8 @@ export interface XigmaNasImportResult {
   shareCount: number;
   auxParamCount: number;
   warnings: string[];
+  /** Directives qui exécutent des commandes en root : l'import doit les nommer et les faire confirmer */
+  dangerousDirectives: DangerousDirective[];
 }
 
 interface SimpleXmlNode {
@@ -207,13 +228,16 @@ function applyAuxParams(
         count++;
         continue;
       }
+      const danger = dangerousReason(key, value);
       report.push({
         section: sectionName,
         tag: "auxparam",
         value: `${key} = ${value}`,
         mapped: `${key} = ${value}`,
-        level: "info",
-        note: "Directive personnalisée <auxparam> importée.",
+        level: danger ? "danger" : "info",
+        note: danger
+          ? `DANGER : cette directive ${danger}, en root. Vérifiez-la avant d'importer.`
+          : "Directive personnalisée <auxparam> importée.",
       });
       setEntry(sec, key, value);
       count++;
@@ -390,6 +414,11 @@ export function importXigmaNasXml(
   for (const sh of xmlShares) {
     const name = childText(sh, "name");
     if (!name) continue;
+    const nameErr = sambaShareNameError(name, sections.map((x) => x.name));
+    if (nameErr) {
+      report.push({ section: name, tag: "name", value: name, level: "dropped", note: `Partage ignoré : nom invalide (${nameErr}).` });
+      continue;
+    }
     const sec: IniSection = { name, entries: [], flavor: "samba" };
     sections.push(sec);
 
@@ -520,8 +549,9 @@ export function importXigmaNasXml(
     doc,
     text,
     report,
-    shareCount: xmlShares.length,
+    shareCount: sections.length - 1,
     auxParamCount,
     warnings,
+    dangerousDirectives: findDangerousDirectives(text),
   };
 }
