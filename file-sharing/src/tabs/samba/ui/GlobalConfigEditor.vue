@@ -15,6 +15,7 @@ import {
 import { KeyValueSyntax, SambaGlobalConfig } from "@45drives/houston-common-lib";
 import { BooleanKeyValueSuite } from "@/tabs/samba/ui/BooleanKeyValueSuite"; // TODO: move to common-ui
 import ManageSambaPasswordsButton from '@/tabs/samba/ui/ManageSambaPasswordsButton.vue';
+import SambaParamEditor from "@/tabs/samba/ui/SambaParamEditor.vue";
 
 const _ = cockpit.gettext;
 
@@ -32,6 +33,7 @@ const {
   resetChanges,
 } = useTempObjectStaging(computed(() => props.globalConf));
 
+const revealCatalogEditor = ref(true);
 const revealAdvancedTextarea = ref(false);
 watchEffect(() => {
   if (Object.entries(tempGlobalConfig.value?.advancedOptions ?? {}).length) {
@@ -103,6 +105,15 @@ const logLevelOptions: SelectMenuOption<number>[] = [5, 4, 3, 2, 1, 0].map((n) =
           </template>
         </ToggleSwitch>
       </ToggleSwitchGroup>
+      <Disclosure v-model:show="revealCatalogEditor">
+        <template v-slot:label>
+          {{ _("Options Samba complètes (Async / ZFS, performances, VFS, sécurité…)") }}
+        </template>
+        <SambaParamEditor
+          v-model="tempGlobalConfig.advancedOptions"
+          scope="global"
+        />
+      </Disclosure>
       <Disclosure v-model:show="revealAdvancedTextarea">
         <template v-slot:label>
           {{ _("Advanced") }}

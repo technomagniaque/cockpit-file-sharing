@@ -26,8 +26,11 @@ import { useUserSettings } from "@/common/user-settings";
 
 import GlobalConfigEditor from "./GlobalConfigEditor.vue";
 import ShareListView from "@/tabs/samba/ui/ShareListView.vue";
+import XigmaNasImportCard from "@/tabs/samba/ui/XigmaNasImportCard.vue";
+import SmbBackendSwitcher from "@/common/ui/SmbBackendSwitcher.vue";
+import SmbConfigBackupsCard from "@/common/ui/SmbConfigBackupsCard.vue";
 
-import { watch, computed, provide } from "vue";
+import { ref, watch, computed, provide } from "vue";
 
 import { SambaManager } from "@/tabs/samba/samba-manager";
 import { ok, okAsync } from "neverthrow";
@@ -48,6 +51,8 @@ const [clusterRef] = computedResult(() => cluster);
 
 const sambaManager = new SambaManager(server);
 provide(sambaManagerInjectionKey, sambaManager);
+const switcherRef = ref<InstanceType<typeof SmbBackendSwitcher> | null>(null);
+const backupsCardRef = ref<InstanceType<typeof SmbConfigBackupsCard> | null>(null);
 
 const [globalConf, reloadGlobalConf] = computedResult(() => sambaManager.getGlobalConfig());
 
@@ -199,6 +204,13 @@ const importFromSmbConf = (smbConfPath: string) =>
     .andThen(() => reloadShares())
     .map(() => reportSuccess(_("Imported configuration")));
 
+const importConfigText = (newConfigContents: string) =>
+  sambaManager
+    .importConfig(newConfigContents)
+    .andThen(() => reloadGlobalConf())
+    .andThen(() => reloadShares())
+    .map(() => reportSuccess(_("Configuration importée dans le registre Samba.")));
+
 const actions = wrapActions({
   applyGlobalSettings,
   addShare,
@@ -207,6 +219,7 @@ const actions = wrapActions({
   checkIfSmbConfIncludesRegistry,
   fixSmbConfIncludeRegistry,
   importConfig,
+  importConfigText,
   exportConfig,
   importFromSmbConf,
 });
@@ -239,6 +252,28 @@ const [ubu20QuirkStopBeforeEnable] = computedResult(() => {
 
 <template>
   <CenteredCardColumn>
+    <SmbBackendSwitcher
+      ref="switcherRef"
+      :smbConfPath="smbConfPath"
+      @switched="
+        () => {
+          reloadGlobalConf();
+          reloadShares();
+          backupsCardRef?.refresh();
+        }
+      "
+    />
+    <SmbConfigBackupsCard
+      ref="backupsCardRef"
+      :smbConfPath="smbConfPath"
+      @restored="
+        () => {
+          reloadGlobalConf();
+          reloadShares();
+          switcherRef?.refresh();
+        }
+      "
+    />
     <GlobalConfigEditor
       v-if="globalConf"
       :globalConf="globalConf"
@@ -288,6 +323,7 @@ const [ubu20QuirkStopBeforeEnable] = computedResult(() => {
         </button>
       </div>
     </CardContainer>
+    <XigmaNasImportCard @importSmbConf="(text) => actions.importConfigText(text)" />
     <SystemdServiceCard
       v-if="clusterRef && smbServiceName && ubu20QuirkStopBeforeEnable !== undefined"
       :name="_('Samba Service')"

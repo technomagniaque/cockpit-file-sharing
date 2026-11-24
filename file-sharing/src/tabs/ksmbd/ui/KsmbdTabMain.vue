@@ -2,6 +2,8 @@
 import { computed, onMounted, ref } from "vue";
 import { CenteredCardColumn, CardContainer, pushNotification, Notification } from "@45drives/houston-common-ui";
 import SystemdServiceCard from "@/common/ui/SystemdServiceCard.vue";
+import SmbBackendSwitcher from "@/common/ui/SmbBackendSwitcher.vue";
+import SmbConfigBackupsCard from "@/common/ui/SmbConfigBackupsCard.vue";
 import { useUserSettings } from "@/common/user-settings";
 import KsmbdParamEditor from "./KsmbdParamEditor.vue";
 import KsmbdPermissionSimulator from "./KsmbdPermissionSimulator.vue";
@@ -18,6 +20,8 @@ import { analyzeDualProtocol, applyDualProtocolRecommendations, overlappingExpor
 import { getValue } from "../ini";
 
 const userSettings = useUserSettings();
+const switcherRef = ref<InstanceType<typeof SmbBackendSwitcher> | null>(null);
+const backupsCardRef = ref<InstanceType<typeof SmbConfigBackupsCard> | null>(null);
 const manager = new KsmbdManager();
 const nfsManager = new NFSv4Manager();
 const nfsExports = ref<NFSExport[]>([]);
@@ -221,6 +225,27 @@ const envIssues = computed(() => {
         <button class="btn btn-secondary" :disabled="busy" @click="reload">Relire</button>
       </div>
     </CardContainer>
+
+    <SmbBackendSwitcher
+      ref="switcherRef"
+      :smbConfPath="userSettings.samba.confPath"
+      @switched="
+        () => {
+          reload();
+          backupsCardRef?.refresh();
+        }
+      "
+    />
+    <SmbConfigBackupsCard
+      ref="backupsCardRef"
+      :smbConfPath="userSettings.samba.confPath"
+      @restored="
+        () => {
+          reload();
+          switcherRef?.refresh();
+        }
+      "
+    />
 
     <template v-if="view === 'config'">
       <CardContainer>

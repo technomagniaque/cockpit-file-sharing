@@ -24,6 +24,7 @@ import type { SambaManager } from "../samba-manager";
 import { okAsync } from "neverthrow";
 import CephOptionsView from "@/common/ui/CephOptions.vue";
 import { isCephOptions } from "@/common/mountpoint-options";
+import SambaParamEditor from "@/tabs/samba/ui/SambaParamEditor.vue";
 
 const _ = cockpit.gettext;
 const _N = cockpit.ngettext;
@@ -94,6 +95,7 @@ const { validationResult: shareNameValidationResult } = validationScope.useValid
   return validationSuccess();
 });
 
+const revealCatalogEditor = ref(true);
 const revealAdvancedTextarea = ref(false);
 watchEffect(() => {
   if (Object.entries(tempShareConfig.value?.advancedOptions ?? {}).length) {
@@ -290,6 +292,16 @@ watch(
           </template>
         </ToggleSwitch>
       </ToggleSwitchGroup>
+
+      <Disclosure v-model:show="revealCatalogEditor">
+        <template v-slot:label>
+          {{ _("Options Samba du partage (Async / ZFS, verrous, VFS, accès…)") }}
+        </template>
+        <SambaParamEditor
+          v-model="tempShareConfig.advancedOptions"
+          scope="share"
+        />
+      </Disclosure>
 
       <Disclosure v-model:show="revealAdvancedTextarea">
         <template v-slot:label>
