@@ -92,7 +92,7 @@ function toggleListValue(p: KsmbdParam, item: string) {
       </label>
     </div>
 
-    <details v-for="g in groups" :key="g.cat" class="rounded-lg border border-default px-3 py-2" :open="g.cat === 'general' || g.cat === 'access' || g.cat === 'rdma'">
+    <details v-for="g in groups" :key="g.cat" class="rounded-lg border border-default px-3 py-2" :open="g.cat === 'identity' || g.cat === 'access' || g.cat === 'rdma'">
       <summary class="cursor-pointer text-label">{{ g.label }}</summary>
       <div class="mt-2 grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-3">
         <div v-for="p in g.params" :key="p.key">

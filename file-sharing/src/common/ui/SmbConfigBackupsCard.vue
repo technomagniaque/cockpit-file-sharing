@@ -101,7 +101,7 @@ async function uploadBackupFile() {
         busy.value = false;
       }
     },
-    (err) => {
+    async (err) => {
       if (err) {
         pushNotification(new Notification("Lecture du fichier annulée", err?.message ?? String(err), "warning"));
       }
