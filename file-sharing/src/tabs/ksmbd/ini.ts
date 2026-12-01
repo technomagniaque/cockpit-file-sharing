@@ -12,6 +12,8 @@
  * | « ; » ou « # » dans une valeur | gardés | la valeur s'arrête là |
  * | valeur vide | définit la clé à vide | clé ignorée |
  * | ligne sans « = » ou clé hors section | ignorée | fichier rejeté (erreur) |
+ * | « \r » (fichier CRLF), caractère de contrôle | ignoré | fichier rejeté (erreur) |
+ * | espaces en fin de valeur | retirés | gardés |
  */
 import { normalizeKey } from "./ksmbd-params";
 
@@ -42,6 +44,8 @@ export interface IniDocument {
   errors?: IniError[];
   /** valeurs tronquées par ksmbd-tools au premier « ; » ou « # » */
   truncated?: { section: string; key: string; raw: string; value: string }[];
+  /** lignes acceptées par ksmbd-tools mais lues autrement qu'affiché (saveur ksmbd seulement) */
+  warnings?: IniError[];
 }
 
 /** Normalisation de clé selon la saveur. */
@@ -49,23 +53,117 @@ export function keyNorm(key: string, flavor: IniFlavor = "samba"): string {
   return flavor === "ksmbd" ? key.trim().toLowerCase() : normalizeKey(key);
 }
 
+/** Espaces que ksmbd-tools retire (cp_ltrim / cp_rtrim) : espace et tabulation seulement. */
+const ltrimST = (s: string) => s.replace(/^[ \t]+/, "");
+const rtrimST = (s: string) => s.replace(/[ \t]+$/, "");
+/** cp_printable() : >= 0x20 sauf DEL, ou tabulation (les octets UTF-8 > 0x7f sont acceptés). */
 // eslint-disable-next-line no-control-regex
-const isPrintable = (s: string) => !/[\x00-\x08\x0a-\x1f\x7f]/.test(s);
+const KSMBD_NON_PRINTABLE = /[\x00-\x08\x0a-\x1f\x7f]/;
+/** Clés dont ksmbd-tools garderait des espaces finaux (chemin, compte) : la valeur ne désignerait plus rien. */
+const KSMBD_TRAILING_SPACE_KEYS = new Set(["path", "root directory", "force user", "force group", "guest account"]);
+
+function describeNonPrintable(s: string): string {
+  const c = KSMBD_NON_PRINTABLE.exec(s)?.[0];
+  if (c === "\r") return "fin de ligne Windows (CR) : ksmbd-tools rejette tout le fichier";
+  return `caractère non imprimable ${JSON.stringify(c)} : ksmbd-tools rejette tout le fichier`;
+}
+
+/**
+ * Lecture exacte de ksmbd-tools (tools/config_parser.c, process_smbconf_entry) :
+ *  - lignes découpées sur « \n » seulement : un « \r » (fichier CRLF) est un caractère
+ *    non imprimable, la ligne et donc tout le fichier sont rejetés ;
+ *  - seuls l'espace et la tabulation sont retirés en tête de ligne et autour de la clé ;
+ *  - « [nom] » n'est une section que si le nom (non vide, < 64 octets, imprimable, sans
+ *    « [ » ni « ] ») est suivi seulement d'espaces ou d'un commentaire ; le nom n'est pas
+ *    rogné (« [ data ] » est le partage « data » entouré d'espaces) ; sinon la ligne est
+ *    lue comme « clé = valeur » ;
+ *  - la clé ne peut contenir ni « ; », ni « # », ni caractère de contrôle ;
+ *  - la valeur s'arrête au premier « ; » ou « # » ; les espaces finaux qui précèdent sont
+ *    GARDÉS par ksmbd-tools (« path = /tank/a ; x » vaut « /tank/a ») : ils sont retirés
+ *    ici pour l'affichage et signalés dans warnings pour les chemins et comptes.
+ */
+function parseKsmbd(text: string): IniDocument {
+  const doc: IniDocument = { sections: [], flavor: "ksmbd", errors: [], truncated: [], warnings: [] };
+  let current: IniSection | null = null;
+  text.split("\n").forEach((raw, idx) => {
+    const lineNo = idx + 1;
+    const entry = ltrimST(raw);
+    if (entry === "" || entry[0] === ";" || entry[0] === "#") return;
+    const shown = rtrimST(entry.replace(/\r$/, ""));
+    if (entry[0] === "[") {
+      const close = entry.indexOf("]");
+      if (close > 1) {
+        const name = entry.slice(1, close);
+        const rest = ltrimST(entry.slice(close + 1));
+        const nameOk =
+          new TextEncoder().encode(name).length <= KSMBD_MAX_SHARE_NAME_BYTES && !KSMBD_NON_PRINTABLE.test(name) && !name.includes("[");
+        if (nameOk && (rest === "" || rest[0] === ";" || rest[0] === "#")) {
+          current = findSection(doc, name) ?? { name, entries: [], flavor: "ksmbd" };
+          if (!doc.sections.includes(current)) doc.sections.push(current);
+          return;
+        }
+      }
+      // pas une section pour ksmbd-tools : il essaie « clé = valeur » ; sans « = », c'est une erreur
+      if (!entry.includes("=")) {
+        doc.errors!.push({ line: lineNo, text: shown, reason: "section invalide (nom vide, > 63 octets, « [ », caractère de contrôle ou texte après « ] ») : ksmbd-tools rejette tout le fichier" });
+        return;
+      }
+    }
+    const eq = entry.indexOf("=");
+    if (eq < 0) {
+      doc.errors!.push({ line: lineNo, text: shown, reason: "ligne sans « = » : ksmbd-tools rejette tout le fichier" });
+      return;
+    }
+    if (eq === 0) {
+      doc.errors!.push({ line: lineNo, text: shown, reason: "clé vide : ksmbd-tools rejette tout le fichier" });
+      return;
+    }
+    const keyPart = entry.slice(0, eq);
+    if (/[;#]/.test(keyPart) || KSMBD_NON_PRINTABLE.test(keyPart)) {
+      const reason = KSMBD_NON_PRINTABLE.test(keyPart) ? describeNonPrintable(keyPart) : "« ; » ou « # » dans la clé : ksmbd-tools rejette tout le fichier";
+      doc.errors!.push({ line: lineNo, text: shown, reason });
+      return;
+    }
+    if (!current) {
+      doc.errors!.push({ line: lineNo, text: shown, reason: "paramètre avant toute section : rejeté par ksmbd-tools" });
+      return;
+    }
+    const key = rtrimST(keyPart);
+    const after = ltrimST(entry.slice(eq + 1));
+    const cut = after.search(/[;#]/);
+    const ksmbdValue = cut >= 0 ? after.slice(0, cut) : after;
+    if (KSMBD_NON_PRINTABLE.test(ksmbdValue)) {
+      doc.errors!.push({ line: lineNo, text: shown, reason: describeNonPrintable(ksmbdValue) });
+      return;
+    }
+    const value = rtrimST(ksmbdValue);
+    if (cut >= 0 && value) doc.truncated!.push({ section: current.name, key, raw: rtrimST(after.replace(/\r$/, "")), value });
+    // valeur vide : ksmbd-tools n'enregistre pas la clé ; première occurrence gagnante
+    if (value === "" || getValue(current, key) !== undefined) return;
+    if (ksmbdValue !== value && KSMBD_TRAILING_SPACE_KEYS.has(keyNorm(key, "ksmbd"))) {
+      doc.warnings!.push({
+        line: lineNo,
+        text: shown,
+        reason: `ksmbd-tools garde les espaces avant ${cut >= 0 ? "le commentaire" : "la fin de ligne"} : il lit « ${ksmbdValue} », qui ne correspond à aucun ${keyNorm(key, "ksmbd") === "path" || keyNorm(key, "ksmbd") === "root directory" ? "dossier" : "compte"} (affiché et réenregistré sans ces espaces)`,
+      });
+    }
+    setValue(current, key, value);
+  });
+  return doc;
+}
 
 export function parseIni(text: string, flavor: IniFlavor = "samba"): IniDocument {
+  if (flavor === "ksmbd") return parseKsmbd(text);
+  // Samba (lib/util/params.c) : continuation « \ », clé hors section rangée en [global], dernière occurrence gagnante
   const doc: IniDocument = { sections: [], flavor, errors: [], truncated: [] };
   let current: IniSection | null = null;
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let pending = "";
-  let pendingStart = 0;
-  lines.forEach((raw, idx) => {
-    const lineNo = idx + 1;
+  lines.forEach((raw) => {
     let line = pending + raw;
-    const startLine = pending ? pendingStart : lineNo;
     pending = "";
-    if (flavor === "samba" && /\\\s*$/.test(line) && !/^\s*[;#]/.test(line)) {
+    if (/\\\s*$/.test(line) && !/^\s*[;#]/.test(line)) {
       pending = line.replace(/\\\s*$/, " ");
-      pendingStart = startLine;
       return;
     }
     line = line.trim();
@@ -78,33 +176,12 @@ export function parseIni(text: string, flavor: IniFlavor = "samba"): IniDocument
       return;
     }
     const eq = line.indexOf("=");
-    if (eq < 0) {
-      if (flavor === "ksmbd") doc.errors!.push({ line: startLine, text: line, reason: "ligne sans « = » : ksmbd-tools rejette tout le fichier" });
-      return;
-    }
+    if (eq < 0) return;
     const key = line.slice(0, eq).trim();
-    let value = line.slice(eq + 1).trim();
+    const value = line.slice(eq + 1).trim();
     if (!current) {
-      if (flavor === "ksmbd") {
-        doc.errors!.push({ line: startLine, text: line, reason: "paramètre avant toute section : rejeté par ksmbd-tools" });
-        return;
-      }
       current = findSection(doc, "global") ?? { name: "global", entries: [], flavor };
       if (!doc.sections.includes(current)) doc.sections.push(current);
-    }
-    if (flavor === "ksmbd") {
-      const cut = value.search(/[;#]/);
-      if (cut >= 0) {
-        const kept = value.slice(0, cut).trimEnd();
-        if (kept) doc.truncated!.push({ section: current.name, key, raw: value, value: kept });
-        value = kept;
-      }
-      if (!isPrintable(value)) {
-        doc.errors!.push({ line: startLine, text: line, reason: "caractère non imprimable dans la valeur" });
-        return;
-      }
-      // valeur vide : ksmbd-tools n'enregistre pas la clé ; première occurrence gagnante
-      if (value === "" || getValue(current, key) !== undefined) return;
     }
     setValue(current, key, value);
   });
@@ -217,16 +294,21 @@ export function ksmbdWriteIssues(doc: IniDocument): IniWriteIssue[] {
   for (const s of doc.sections) {
     const low = s.name.toLowerCase();
     if (!s.name.trim()) issues.push({ section: s.name, reason: "nom de section vide" });
-    else if (s.name.includes("]") || ctl.test(s.name)) issues.push({ section: s.name, reason: "nom de section avec « ] » ou caractère de contrôle" });
+    else if (/[[\]]/.test(s.name) || ctl.test(s.name)) issues.push({ section: s.name, reason: "nom de section avec « [ », « ] » ou caractère de contrôle" });
     else if (new TextEncoder().encode(s.name).length > KSMBD_MAX_SHARE_NAME_BYTES && low !== "global")
       issues.push({ section: s.name, reason: `nom de partage trop long (${KSMBD_MAX_SHARE_NAME_BYTES} octets au plus)` });
     if (seen.has(low)) issues.push({ section: s.name, reason: "section en double (casse ignorée) : ksmbd-tools les fusionne" });
     seen.add(low);
+    if (!RESERVED_SHARE_NAMES.includes(low) && !(getValue(s, "path") ?? "").trim())
+      issues.push({ section: s.name, key: "path", reason: "partage sans path : ksmbd-tools ignore une valeur vide, le partage serait inaccessible" });
     for (const e of s.entries) {
       const k = e.key.trim();
-      if (!k || k.includes("=") || /^[[;#]/.test(k) || ctl.test(k) || k.includes("\t"))
+      // ksmbd-tools refuse « ; » / « # » n'importe où dans la clé ; « [ » en tête la ferait prendre pour une section
+      if (!k || k.includes("=") || k.startsWith("[") || /[;#]/.test(k) || ctl.test(k) || k.includes("\t"))
         issues.push({ section: s.name, key: e.key, reason: "clé vide ou avec « = », « [ », « ; », « # », tabulation ou caractère de contrôle" });
       if (ctl.test(e.value)) issues.push({ section: s.name, key: e.key, reason: "caractère de contrôle dans la valeur" });
+      else if (KSMBD_TRAILING_SPACE_KEYS.has(keyNorm(e.key, "ksmbd")) && /[ \t]$/.test(e.value))
+        issues.push({ section: s.name, key: e.key, reason: `espace en fin de valeur : ksmbd-tools le garde (« ${e.value} » ne désignerait rien)` });
       else if (/[;#]/.test(e.value))
         issues.push({ section: s.name, key: e.key, reason: `« ; » ou « # » dans la valeur : ksmbd-tools la couperait en « ${e.value.slice(0, e.value.search(/[;#]/)).trim()} »` });
     }

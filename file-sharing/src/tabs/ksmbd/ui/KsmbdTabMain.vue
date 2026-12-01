@@ -43,7 +43,11 @@ const newShareError = ref("");
 const busy = ref(false);
 const view = ref<"config" | "simulator" | "convert">("config");
 const needsRestart = ref(false);
-const parseIssues = ref<{ errors: NonNullable<IniDocument["errors"]>; truncated: NonNullable<IniDocument["truncated"]> }>({ errors: [], truncated: [] });
+const parseIssues = ref<{
+  errors: NonNullable<IniDocument["errors"]>;
+  truncated: NonNullable<IniDocument["truncated"]>;
+  warnings: NonNullable<IniDocument["warnings"]>;
+}>({ errors: [], truncated: [], warnings: [] });
 
 const header = ["ksmbd.conf géré par cockpit-file-sharing — voir ksmbd.conf(5)"];
 const currentText = computed(() => serializeIni(doc.value, header));
@@ -56,7 +60,7 @@ const netdevs = computed(() => (probe.value?.netdevs ?? []).map((n) => n.name));
 function loadText(text: string, markSaved = false) {
   // lecture façon ksmbd-tools : première occurrence, troncature au « ; » / « # », pas de continuation
   const parsed = parseIni(text, "ksmbd");
-  parseIssues.value = { errors: parsed.errors ?? [], truncated: parsed.truncated ?? [] };
+  parseIssues.value = { errors: parsed.errors ?? [], truncated: parsed.truncated ?? [], warnings: parsed.warnings ?? [] };
   if (!findSection(parsed, "global")) parsed.sections.unshift({ name: "global", entries: [], flavor: "ksmbd" });
   doc.value = parsed;
   rawText.value = serializeIni(parsed, header);
@@ -271,12 +275,15 @@ const envIssues = computed(() => {
           Le redémarrage coupe les connexions SMB en cours (ksmbd.control --shutdown puis ksmbd.mountd).
           <button class="btn btn-secondary ml-2" :disabled="busy" @click="restartKsmbd">systemctl restart ksmbd</button>
         </div>
-        <div v-if="parseIssues.errors.length || parseIssues.truncated.length" class="mb-3 rounded-lg border border-default p-3 text-sm">
+        <div v-if="parseIssues.errors.length || parseIssues.truncated.length || parseIssues.warnings.length" class="mb-3 rounded-lg border border-default p-3 text-sm">
           <div v-for="e in parseIssues.errors" :key="'e' + e.line" class="text-danger">
             Ligne {{ e.line }} : <span class="font-mono">{{ e.text }}</span> — {{ e.reason }}
           </div>
           <div v-for="t in parseIssues.truncated" :key="t.section + t.key" class="text-warning">
             [{{ t.section }}] <span class="font-mono">{{ t.key }} = {{ t.raw }}</span> est lu « {{ t.value }} » par ksmbd-tools (coupé au « ; » ou « # »)
+          </div>
+          <div v-for="w in parseIssues.warnings" :key="'w' + w.line" class="text-warning">
+            Ligne {{ w.line }} : <span class="font-mono">{{ w.text }}</span> — {{ w.reason }}
           </div>
         </div>
         <div class="button-group-row mb-3">

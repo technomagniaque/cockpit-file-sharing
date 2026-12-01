@@ -26,8 +26,10 @@ suite("noms de partage et sérialisation sûre", () => {
     doc.sections.push({ name: "x]\n[y", entries: [{ key: "path\nguest ok", value: "/t" }], flavor: "ksmbd" });
     const text = serializeIni(doc, ["en-tête\n[global]"]);
     const back = parseIni(text, "ksmbd");
-    // un nom contenant « ] » (refusé par shareNameError) est tronqué à la relecture, mais ne crée aucune section
-    expect(back.sections.map((s) => s.name)).toEqual(["global", "s", "x"]);
+    // un nom contenant « ] » (refusé par shareNameError) donne « [x] [y] » : pas une section pour
+    // ksmbd-tools (texte après « ] »), qui rejetterait le fichier — writeConf le refuse
+    expect(back.sections.map((s) => s.name)).toEqual(["global", "s"]);
+    expect(back.errors!.map((e) => e.text)).toEqual(["[x] [y]"]);
     expect(getValue(findSection(back, "s"), "comment")).toBe("ok [pirate] \tpath = / \tguest ok = yes");
     expect(findSection(back, "pirate")).toBeUndefined();
     expect(text.split("\n").filter((l) => l.trim().startsWith("[")).length).toBe(3);
