@@ -435,6 +435,13 @@ function add(report: ReportLine[], l: ReportLine) {
   report.push(l);
 }
 
+/**
+ * Clés (normalisées Samba) dont le retrait élargirait l'accès ou casserait le partage :
+ * une valeur non convertible y est bloquante, pas un simple « dropped ».
+ * (hosts allow / hosts deny sont déjà bloquants : ksmbd-tools les ignore.)
+ */
+const ACCESS_KEYS_NOT_DROPPABLE = new Set(["path", "validusers", "invalidusers", "readlist", "hostsallow", "allowhosts", "hostsdeny", "denyhosts"]);
+
 function convertSection(src: IniSection, ctx: Ctx, map: Record<string, Converter>, drops: Record<string, string>, other: Record<string, Converter>) {
   for (const e of src.entries) {
     const nk = normalizeKey(e.key);
@@ -449,6 +456,10 @@ function convertSection(src: IniSection, ctx: Ctx, map: Record<string, Converter
     if (nk === "fruit:timemachine" || (ctx.isGlobal && nk === "maxconnections")) continue; // traités après la section
     if (/[;#]/.test(value) && nk !== "comment") {
       add(ctx.report, { section: ctx.section, key: e.key, from: value, action: "dropped", note: "contient « ; » ou « # » : ksmbd-tools couperait la valeur à cet endroit" });
+      // sans ces clés, le partage serait plus ouvert (valid users, invalid users, read list) ou sans dossier (path)
+      if (ACCESS_KEYS_NOT_DROPPABLE.has(nk)) {
+        ctx.blocking.push(`[${ctx.section}] ${e.key} = ${value} : « ; » ou « # » non représentable dans ksmbd.conf, la clé est retirée — l'accès au partage changerait. Corrigez la valeur dans Samba puis reconvertissez.`);
+      }
       continue;
     }
     if (nk === "comment" && /[;#]/.test(value)) {
