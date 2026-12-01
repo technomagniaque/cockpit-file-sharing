@@ -37,6 +37,14 @@ const EXEC_PARAMS = new Set([
 /** Paramètres qui chargent un autre fichier de configuration (contournerait la vérification). */
 const INCLUDE_PARAMS = new Set(["include", "configfile", "configbackend"]);
 
+/**
+ * Paramètres qui chargent des modules Samba (.so). Un nom contenant « / » désigne un
+ * fichier quelconque : selon la version de Samba, il peut être chargé tel quel dans
+ * smbd (root), donc exécuter du code arbitraire.
+ */
+const MODULE_PARAMS = new Set(["vfsobjects", "vfsobject", "preloadmodules", "passdbbackend", "authmethods"]);
+const isModuleParam = (k: string) => MODULE_PARAMS.has(k) || (k.startsWith("idmapconfig") && k.endsWith("backend"));
+
 /** « logon script » est un chemin côté client Windows : il n'est jamais exécuté par le NAS. */
 const CLIENT_SIDE = new Set(["logonscript"]);
 
@@ -47,6 +55,10 @@ export function dangerousReason(key: string, value: string): string | undefined 
   if (EXEC_PARAMS.has(k)) return "exécute une commande sur le NAS";
   if (k.endsWith("command") || k.endsWith("script") || k.endsWith("program")) {
     return "exécute une commande sur le NAS";
+  }
+  // « tdbsam:/var/lib/samba/private/passdb.tdb » : le chemin après « : » est un argument, pas un module
+  if (isModuleParam(k) && value.split(/[\s,]+/).some((m) => m.split(":")[0]!.includes("/"))) {
+    return "charge un module depuis un chemin de fichier : code arbitraire dans smbd (root)";
   }
   if (INCLUDE_PARAMS.has(k)) {
     const v = value.trim().toLowerCase();
