@@ -182,7 +182,8 @@ onMounted(refresh);
             {{ status.sambaActive ? "actif" : "arrêté" }}
             ({{ status.sambaEnabled ? "au boot" : "manuel" }})
           </div>
-          <div class="text-xs text-muted">Comptes Samba : {{ status.sambaUsers.join(", ") || "aucun" }}</div>
+          <div v-if="status.sambaUsersError" class="text-xs text-warning">Comptes Samba inconnus : {{ status.sambaUsersError }}</div>
+          <div v-else class="text-xs text-muted">Comptes Samba : {{ status.sambaUsers.join(", ") || "aucun" }}</div>
         </div>
 
         <div class="rounded-lg border border-default p-2">
@@ -192,7 +193,8 @@ onMounted(refresh);
             {{ status.ksmbdActive ? "actif" : "arrêté" }}
             ({{ status.ksmbdEnabled ? "au boot" : "manuel" }})
           </div>
-          <div class="text-xs text-muted">Comptes ksmbd : {{ status.ksmbdUsers.join(", ") || "aucun" }}</div>
+          <div v-if="status.ksmbdUsersError" class="text-xs text-warning">Comptes ksmbd inconnus : {{ status.ksmbdUsersError }}</div>
+          <div v-else class="text-xs text-muted">Comptes ksmbd : {{ status.ksmbdUsers.join(", ") || "aucun" }}</div>
         </div>
       </div>
 

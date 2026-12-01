@@ -356,6 +356,10 @@ export interface SmbBackendStatus {
   ksmbdUsers: string[];
   missingSambaUsers: string[];
   missingKsmbdUsers: string[];
+  /** pdbedit -L a échoué : sambaUsers est inconnu, pas vide (les écarts de comptes sont alors faux) */
+  sambaUsersError?: string;
+  /** ksmbdpwd.db présent mais illisible : ksmbdUsers est inconnu, pas vide */
+  ksmbdUsersError?: string;
   wsdd2BoundTo: string;
 }
 
@@ -434,8 +438,11 @@ export function parseBackendProbe(stdout: string): SmbBackendStatus {
     activeBackend,
     sambaUsers,
     ksmbdUsers,
-    missingSambaUsers: ksmbdUsers.filter((u) => !sambaSet.has(u)),
-    missingKsmbdUsers: sambaUsers.filter((u) => !ksmbdSet.has(u)),
+    // une liste illisible n'est pas vide : pas d'écart calculé à partir d'elle
+    missingSambaUsers: kv.samba_users_error ? [] : ksmbdUsers.filter((u) => !sambaSet.has(u)),
+    missingKsmbdUsers: kv.ksmbd_users_error ? [] : sambaUsers.filter((u) => !ksmbdSet.has(u)),
+    ...(kv.samba_users_error ? { sambaUsersError: kv.samba_users_error } : {}),
+    ...(kv.ksmbd_users_error ? { ksmbdUsersError: kv.ksmbd_users_error } : {}),
     wsdd2BoundTo: kv.wsdd2_binds || "",
   };
 }
@@ -496,10 +503,18 @@ p445=$(ss -tlnp 'sport = :445' 2>/dev/null | awk 'NR>1{print $NF}' | tr '\n' ' '
 echo "port445=$p445"
 ws=$(systemctl show -p BindsTo --value wsdd2.service 2>/dev/null || true)
 echo "wsdd2_binds=$ws"
+su=""
+if command -v pdbedit >/dev/null 2>&1 && ! su=$(pdbedit -L 2>/dev/null); then
+  echo "samba_users_error=pdbedit -L : $(pdbedit -L 2>&1 >/dev/null | head -1)"; su=""
+fi
+ku=""
+if [ -e "$3" ] && ! ku=$(cut -d: -f1 -- "$3" 2>/dev/null); then
+  echo "ksmbd_users_error=$3 illisible : $(cut -d: -f1 -- "$3" 2>&1 >/dev/null | head -1)"; ku=""
+fi
 echo "--samba-users"
-command -v pdbedit >/dev/null 2>&1 && pdbedit -L 2>/dev/null | cut -d: -f1 || true
+[ -z "$su" ] || printf '%s\n' "$su" | cut -d: -f1
 echo "--ksmbd-users"
-[ -f "$3" ] && cut -d: -f1 -- "$3" 2>/dev/null || true
+[ -z "$ku" ] || printf '%s\n' "$ku"
 `, [KSMBD_CONF, smbConfPath, KSMBD_PWDDB]);
     return parseBackendProbe(r.out);
   }
@@ -625,6 +640,9 @@ exit "$rc"
       warnings.push(
         `Utilisateurs présents dans ksmbd mais absents de Samba : ${status.missingSambaUsers.join(", ")}. Créez leur mot de passe avec « smbpasswd -a ${status.missingSambaUsers[0]} » (ou via le bouton Mots de passe Samba).`
       );
+    }
+    for (const e of [status.sambaUsersError, status.ksmbdUsersError]) {
+      if (e) warnings.push(`Comptes non comparés (${e}) : vérifiez à la main que chaque compte a un mot de passe Samba.`);
     }
 
     let workDir: string | undefined;
@@ -786,6 +804,9 @@ net conf import "$2"
       warnings.push(
         `Utilisateurs présents dans Samba mais absents de ksmbd : ${status.missingKsmbdUsers.join(", ")}. Ajoutez-les avec « ksmbd.adduser -a ${status.missingKsmbdUsers[0]} ».`
       );
+    }
+    for (const e of [status.sambaUsersError, status.ksmbdUsersError]) {
+      if (e) warnings.push(`Comptes non comparés (${e}) : vérifiez à la main que chaque compte a un mot de passe ksmbd (ksmbd.adduser).`);
     }
 
     const wasSambaActive = status.sambaActive;
