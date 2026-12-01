@@ -8,6 +8,7 @@
  */
 import { BashCommand, File, server as defaultServer, unwrap, type Server } from "@45drives/houston-common-lib";
 import { KSMBD_CONF, type RunResult } from "@/tabs/ksmbd/ksmbd-manager";
+import { parseIni } from "@/tabs/ksmbd/ini";
 import type { SmbBackend } from "./smb-backend-switcher";
 import {
   describeDangerous,
@@ -73,7 +74,10 @@ export interface RestoreBackupOptions {
   persistAtBoot: boolean;
   /** Crée automatiquement un backup de l'état courant avant restauration (défaut: true) */
   autoBackupBeforeRestore?: boolean;
+  /** smb.conf à écrire (défaut /etc/samba/smb.conf) ; jamais le chemin noté dans le backup */
   smbConfPath?: string;
+  /** ksmbd.conf à écrire (défaut KSMBD_CONF) ; jamais le chemin noté dans le backup */
+  ksmbdConfPath?: string;
   /**
    * Autorise la restauration de directives qui exécutent des commandes (root preexec, *script…).
    * Par défaut : refusé ; RestoreOutcome.dangerousDirectives liste ce qu'il faut confirmer.
@@ -530,8 +534,16 @@ PY
     const steps: string[] = [];
     const warnings: string[] = [];
     const bundle = await this.readBackup(id);
-    const smbConfPath = opts.smbConfPath || bundle.smbConfPath || "/etc/samba/smb.conf";
-    const ksmbdConfPath = bundle.ksmbdConfPath || KSMBD_CONF;
+    // Les chemins écrits viennent de la configuration de CETTE machine, jamais du JSON : un backup
+    // téléversé pourrait sinon désigner n'importe quel fichier (/etc/sudoers…) et le faire écraser en root.
+    const smbConfPath = opts.smbConfPath || "/etc/samba/smb.conf";
+    const ksmbdConfPath = opts.ksmbdConfPath || KSMBD_CONF;
+    if (opts.restoreSamba && bundle.smbConfPath !== smbConfPath) {
+      warnings.push(`Le backup a été pris depuis ${bundle.smbConfPath} : il est restauré dans ${smbConfPath}.`);
+    }
+    if (opts.restoreKsmbd && bundle.ksmbdConfPath !== ksmbdConfPath) {
+      warnings.push(`Le backup a été pris depuis ${bundle.ksmbdConfPath} : il est restauré dans ${ksmbdConfPath}.`);
+    }
 
     if (!opts.restoreSamba && !opts.restoreKsmbd) {
       return {
@@ -562,6 +574,24 @@ PY
             "Ce backup contient des directives Samba qui exécutent des commandes en root. " +
             "Restauration refusée tant qu'elles ne sont pas confirmées une par une :\n" +
             describeDangerous(danger),
+        };
+      }
+    }
+
+    // ksmbd-tools rejette tout le fichier sur une seule ligne invalide (ksmbd ne redémarrerait plus) :
+    // refus avant toute écriture, comme testparm pour Samba
+    if (opts.restoreKsmbd && bundle.ksmbd.ksmbdConf !== null) {
+      const errors = parseIni(bundle.ksmbd.ksmbdConf, "ksmbd").errors ?? [];
+      if (errors.length) {
+        return {
+          ok: false,
+          backupId: id,
+          rolledBack: false,
+          steps,
+          warnings,
+          error:
+            "ksmbd.conf du backup rejeté (ksmbd-tools refuserait le fichier) :\n" +
+            errors.map((e) => `ligne ${e.line} : ${e.text} — ${e.reason}`).join("\n"),
         };
       }
     }
@@ -603,6 +633,7 @@ PY
             autoBackupBeforeRestore: false,
             allowDangerousDirectives: true, // état précédent de CETTE machine
             smbConfPath,
+            ksmbdConfPath,
           });
           rolledBack = back.ok;
           if (back.ok) steps.push(`Retour automatique au backup de sécurité ${preRestoreBackupId} effectué.`);
@@ -744,8 +775,8 @@ if [ "$target" = "samba" ]; then
     exit 1
   fi
   if [ "$persist" = 1 ]; then
-    systemctl disable ksmbd.service 2>/dev/null || true
-    systemctl enable "$unit" 2>/dev/null || true
+    if systemctl cat -- ksmbd.service >/dev/null 2>&1 && ! systemctl disable ksmbd.service; then echo "WARN=ksmbd.service n'a pas pu être désactivé au démarrage"; fi
+    systemctl enable "$unit" || echo "WARN=$unit n'a pas pu être activé au démarrage"
   fi
   echo "STARTED=$unit"
 else
@@ -765,10 +796,12 @@ else
     exit 1
   fi
   if [ "$persist" = 1 ]; then
-    systemctl disable "$unit" 2>/dev/null || true
-    systemctl enable ksmbd.service 2>/dev/null || true
+    if systemctl cat -- "$unit" >/dev/null 2>&1 && ! systemctl disable "$unit"; then echo "WARN=$unit n'a pas pu être désactivé au démarrage"; fi
+    systemctl enable ksmbd.service || echo "WARN=ksmbd.service n'a pas pu être activé au démarrage"
   fi
-  systemctl is-enabled --quiet wsdd2.service 2>/dev/null && systemctl restart wsdd2.service 2>/dev/null || true
+  if systemctl is-enabled --quiet wsdd2.service 2>/dev/null; then
+    systemctl restart wsdd2.service || echo "WARN=wsdd2.service n'a pas pu être relancé (découverte réseau Windows absente)"
+  fi
   echo "STARTED=ksmbd.service"
 fi
 `,
@@ -791,6 +824,7 @@ fi
           error: `Échec du démarrage du moteur ${targetBackend} : ${sw.err.trim() || sw.out.trim()}`,
         };
       }
+      for (const line of sw.out.split("\n")) if (line.startsWith("WARN=")) warnings.push(line.slice(5));
       steps.push(`Moteur SMB basculé/redémarré sur ${targetBackend}.`);
       return {
         ok: true,
@@ -822,7 +856,8 @@ fi
 exit "$rc"
 `);
     if (rel.code !== 0) {
-      warnings.push(`Rechargement du service actif : ${rel.err.trim() || rel.out.trim()}`);
+      // le moteur actif refuse la configuration restaurée : retour au backup de sécurité (étape 6)
+      return failure(`Rechargement du service actif après restauration échoué : ${rel.err.trim() || rel.out.trim() || "code " + rel.code}`);
     } else if (rel.out.trim()) {
       steps.push(`Service rechargé : ${rel.out.trim().replace(/\n/g, ", ")}`);
     }
