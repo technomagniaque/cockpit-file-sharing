@@ -738,8 +738,7 @@ net conf import "$2"
       steps.push(`Service ${status.sambaService} démarré sur le port 445.`);
 
       if (opts.persistAtBoot) {
-        await this.run('systemctl disable ksmbd.service 2>/dev/null || true; systemctl enable "$1"', [status.sambaService]);
-        steps.push(`Persistance au démarrage : ${status.sambaService} activé, ksmbd.service désactivé.`);
+        await this.persistAtBoot(status.sambaService, "ksmbd.service", steps, warnings);
       }
       if (status.wsdd2BoundTo.includes("ksmbd.service")) {
         warnings.push("wsdd2.service est lié (BindsTo=) à ksmbd.service : il a été arrêté pendant le test Samba (repartira automatiquement au retour sur ksmbd).");
@@ -751,6 +750,23 @@ net conf import "$2"
     } finally {
       await this.removeWorkDir(workDir);
     }
+  }
+
+  /**
+   * Active `enable` au démarrage et désactive `disable`. Le service est déjà démarré :
+   * un échec ici n'annule pas la bascule, mais il est signalé (au prochain redémarrage
+   * du NAS, ce serait l'autre moteur SMB, ou aucun, qui démarrerait).
+   */
+  private async persistAtBoot(enable: string, disable: string, steps: string[], warnings: string[]): Promise<void> {
+    // unité absente (moteur non installé) : rien à désactiver
+    const dis = await this.run('systemctl cat -- "$1" >/dev/null 2>&1 || exit 0; systemctl disable -- "$1"', [disable]);
+    const en = await this.run('systemctl enable -- "$1"', [enable]);
+    if (en.code === 0 && dis.code === 0) {
+      steps.push(`Persistance au démarrage : ${enable} activé, ${disable} désactivé.`);
+      return;
+    }
+    if (en.code !== 0) warnings.push(`${enable} n'a pas pu être activé au démarrage : ${en.err.trim() || "code " + en.code}`);
+    if (dis.code !== 0) warnings.push(`${disable} n'a pas pu être désactivé au démarrage : ${dis.err.trim() || "code " + dis.code}`);
   }
 
   private async switchToKsmbd(
@@ -799,8 +815,9 @@ net conf import "$2"
       }
       steps.push(`Service ${status.sambaService} arrêté (port 445 libre).`);
       if (wasNmbdActive) {
-        await this.run("systemctl stop nmbd.service");
-        steps.push("Service nmbd.service arrêté (NetBIOS).");
+        const nb = await this.run("systemctl stop nmbd.service");
+        if (nb.code === 0) steps.push("Service nmbd.service arrêté (NetBIOS).");
+        else warnings.push(`nmbd.service n'a pas pu être arrêté : ${nb.err.trim() || "code " + nb.code}`);
       }
     }
 
@@ -812,12 +829,12 @@ net conf import "$2"
     steps.push("Service ksmbd.service démarré sur le port 445.");
 
     if (opts.persistAtBoot) {
-      await this.run('systemctl disable "$1" 2>/dev/null || true; systemctl enable ksmbd.service', [status.sambaService]);
-      steps.push(`Persistance au démarrage : ksmbd.service activé, ${status.sambaService} désactivé.`);
+      await this.persistAtBoot("ksmbd.service", status.sambaService, steps, warnings);
     }
     if (status.wsdd2BoundTo.includes("ksmbd.service")) {
-      await this.run("systemctl restart wsdd2.service 2>/dev/null || true");
-      steps.push("wsdd2.service relancé avec ksmbd.");
+      const w = await this.run("systemctl restart wsdd2.service");
+      if (w.code === 0) steps.push("wsdd2.service relancé avec ksmbd.");
+      else warnings.push(`wsdd2.service n'a pas pu être relancé (découverte réseau Windows absente) : ${w.err.trim() || "code " + w.code}`);
     }
     return { ok: true, target: "ksmbd", rolledBack: false, backupId: ctx.backupId, steps, warnings };
   }
