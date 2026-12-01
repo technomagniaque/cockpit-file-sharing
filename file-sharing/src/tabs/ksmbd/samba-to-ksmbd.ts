@@ -12,8 +12,8 @@
  *  - les options propres à ksmbd (RDMA, multicanal, interfaces, tailles d'E/S…)
  *    sont ajoutées à partir des options de conversion.
  */
-import { cloneDoc, deleteValue, findSection, getValue, parseIni, serializeIni, setValue, type IniDocument, type IniSection } from "./ini";
-import { findParam, normalizeKey } from "./ksmbd-params";
+import { cloneDoc, deleteValue, findSection, getValue, parseIni, serializeIni, setValue, shareNameError, type IniDocument, type IniSection } from "./ini";
+import { findParam, ksmbdList, normalizeKey } from "./ksmbd-params";
 import type { NFSExport } from "@/tabs/nfs/data-types";
 import { analyzeDualProtocol, overlappingExports } from "@/common/dual-protocol";
 
@@ -421,9 +421,15 @@ const SKIP_SECTIONS: Record<string, string> = {
   "print$": "pas d'impression",
   netlogon: "pas de contrôleur de domaine",
   sysvol: "pas de contrôleur de domaine",
+  "ipc$": "IPC$ est géré par ksmbd lui-même (restrict anonymous en [global])",
 };
 
 // ------------------------------------------------------------------ conversion
+
+/** Mot sûr à coller dans un shell : tel quel s'il ne contient que [A-Za-z0-9._-], sinon entre apostrophes. */
+export function shellQuote(word: string): string {
+  return /^[A-Za-z0-9._-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+}
 
 function add(report: ReportLine[], l: ReportLine) {
   report.push(l);
@@ -608,6 +614,13 @@ export function convertSambaToKsmbd(sambaDoc: IniDocument, opts: ConversionOptio
       add(report, { section: s.name, action: "skipped-section", note: "available = no dans Samba" });
       continue;
     }
+    // nom que ksmbd-tools refuserait ou lirait autrement (> 63 octets, [ ] ; # = / \ : * ? " < > |, doublon)
+    const nameErr = shareNameError(s.name, out.sections.map((x) => x.name));
+    if (nameErr) {
+      add(report, { section: s.name, action: "skipped-section", note: `nom de partage invalide pour ksmbd (${nameErr}) : renommez-le puis reconvertissez` });
+      blocking.push(`[${s.name}] nom de partage invalide pour ksmbd : ${nameErr}`);
+      continue;
+    }
     const outShare: IniSection = { name: s.name, entries: [], flavor: "ksmbd" };
     const ctx: Ctx = { section: s.name, isGlobal: false, blocking, report, out: outShare, outGlobal, opts, src: s, srcGlobal };
     convertSection(s, ctx, SHARE_MAP, SHARE_DROP, {});
@@ -625,7 +638,7 @@ export function convertSambaToKsmbd(sambaDoc: IniDocument, opts: ConversionOptio
     if (tm !== undefined && sambaBool(tm)) {
       if (opts.timeMachine) {
         setValue(outShare, "time machine", "yes");
-        const vfs = new Set((getValue(outShare, "vfs objects") ?? "").split(/\s+/).filter(Boolean));
+        const vfs = new Set(ksmbdList(getValue(outShare, "vfs objects")));
         vfs.add("streams_xattr");
         setValue(outShare, "vfs objects", [...vfs].join(" "));
         timeMachineShares.push(s.name);
@@ -638,8 +651,8 @@ export function convertSambaToKsmbd(sambaDoc: IniDocument, opts: ConversionOptio
     if (opts.keepWindowsAcls) {
       const ntAcl = sambaBool(getValue(s, "nt acl support") ?? getValue(srcGlobal, "nt acl support") ?? "yes");
       const vfsSrc = (getValue(s, "vfs objects") ?? getValue(srcGlobal, "vfs objects") ?? "").split(/[,\s]+/);
-      if (ntAcl !== false && vfsSrc.includes("acl_xattr") && !(getValue(outShare, "vfs objects") ?? "").includes("acl_xattr")) {
-        const vfs = new Set((getValue(outShare, "vfs objects") ?? "").split(/\s+/).filter(Boolean));
+      if (ntAcl !== false && vfsSrc.includes("acl_xattr") && !ksmbdList(getValue(outShare, "vfs objects")).includes("acl_xattr")) {
+        const vfs = new Set(ksmbdList(getValue(outShare, "vfs objects")));
         vfs.add("acl_xattr");
         setValue(outShare, "vfs objects", [...vfs].join(" "));
         add(report, { section: s.name, key: "vfs objects", to: "acl_xattr", action: "added", note: "hérité de [global] côté Samba" });
@@ -714,14 +727,15 @@ export function convertSambaToKsmbd(sambaDoc: IniDocument, opts: ConversionOptio
   const forced = new Set<string>();
   for (const s of out.sections) {
     for (const k of ["valid users", "write list", "read list"]) {
-      for (const u of (getValue(s, k) ?? "").split(/\s+/).filter((x) => x && !x.startsWith("@"))) users.add(u);
+      // découpage comme ksmbd-tools (virgules ET espaces) ; @groupe, +groupe, &groupe et DOMAINE\compte n'ont pas de ksmbd.adduser
+      for (const u of ksmbdList(getValue(s, k)).filter((x) => !/^[@+&]/.test(x) && !x.includes("\\"))) users.add(u);
     }
     const fu = getValue(s, "force user");
     if (fu) forced.add(fu);
   }
   followUp.unshift(
     "# Comptes : les mots de passe Samba ne sont pas migrables",
-    ...[...users].map((u) => `ksmbd.adduser -a ${u}`),
+    ...[...users].map((u) => `ksmbd.adduser -a ${shellQuote(u)}`),
     "# Pour chaque membre des groupes @… utilisés : ksmbd.adduser -a <compte>",
     ...(forced.size ? [`# force user (${[...forced].join(", ")}) : doit seulement exister comme compte Unix (getent passwd), pas de ksmbd.adduser`] : []),
     "systemctl disable --now smb nmb 2>/dev/null; systemctl disable --now smbd nmbd 2>/dev/null",
