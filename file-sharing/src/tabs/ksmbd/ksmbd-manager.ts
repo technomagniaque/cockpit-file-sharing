@@ -66,9 +66,19 @@ export class KsmbdManager {
     );
   }
 
-  async readConf(): Promise<string> {
-    const r = await this.run('[ -f "$1" ] && cat -- "$1" || true', [this.confPath]);
+  /** Contenu d'un fichier ; "" s'il n'existe pas ; erreur s'il existe mais est illisible. */
+  private async readFileOrEmpty(path: string, what: string): Promise<string> {
+    const r = await this.run('[ -e "$1" ] || exit 0; cat -- "$1"', [path]);
+    if (r.code !== 0) throw new Error(`Lecture de ${what} impossible (${path}) : ${r.err.trim() || "code " + r.code}`);
     return r.out;
+  }
+
+  /**
+   * ksmbd.conf actuel, ou "" s'il n'existe pas. Un fichier présent mais illisible
+   * lève une erreur : le prendre pour vide ferait écraser la vraie configuration.
+   */
+  async readConf(): Promise<string> {
+    return this.readFileOrEmpty(this.confPath, "ksmbd.conf");
   }
 
   /**
@@ -78,6 +88,15 @@ export class KsmbdManager {
    * redémarré (systemctl restart ksmbd = ksmbd.control --shutdown puis ksmbd.mountd).
    */
   async writeConf(text: string): Promise<{ backup: string; reload: RunResult; needsRestart: boolean }> {
+    // ksmbd-tools rejette TOUT le fichier sur une ligne invalide (ligne sans « = », clé hors section,
+    // caractère de contrôle) : ksmbd ne redémarrerait plus. On refuse d'écrire un tel fichier.
+    const errors = parseIni(text, "ksmbd").errors ?? [];
+    if (errors.length) {
+      throw new Error(
+        "ksmbd.conf non modifié : ksmbd-tools rejetterait le fichier.\n" +
+          errors.map((e) => `ligne ${e.line} : ${e.text} — ${e.reason}`).join("\n")
+      );
+    }
     const previous = await this.readConf();
     const globalOf = (t: string) => {
       const g = findSection(parseIni(t, "ksmbd"), "global");
@@ -100,21 +119,34 @@ export class KsmbdManager {
     return this.run("systemctl restart ksmbd.service");
   }
 
-  async readSamba(smbConfPath: string): Promise<{ smbConf: string; registry: string; testparm: string }> {
-    const conf = await this.run('[ -f "$1" ] && cat -- "$1" || true', [smbConfPath]);
-    const reg = await this.run("command -v net >/dev/null && net conf list 2>/dev/null || true");
-    const tp = await this.run('command -v testparm >/dev/null && testparm -s --suppress-prompt "$1" 2>/dev/null || true', [smbConfPath]);
-    return { smbConf: conf.out, registry: reg.out, testparm: tp.out };
+  /**
+   * smb.conf ("" s'il n'existe pas) et registre Samba (`net conf list`).
+   * Un smb.conf illisible lève une erreur. Un registre illisible alors que `net`
+   * est installé est signalé dans registryError au lieu d'être pris pour vide :
+   * les partages du registre manqueraient à la conversion sans que rien ne le dise.
+   */
+  async readSamba(smbConfPath: string): Promise<{ smbConf: string; registry: string; registryError?: string }> {
+    const smbConf = await this.readFileOrEmpty(smbConfPath, "smb.conf");
+    const reg = await this.run('export PATH="$PATH:/usr/sbin:/sbin"; command -v net >/dev/null || exit 0; net conf list');
+    if (reg.code !== 0) {
+      return { smbConf, registry: "", registryError: `net conf list : ${reg.err.trim() || reg.out.trim() || "code " + reg.code}` };
+    }
+    return { smbConf, registry: reg.out };
   }
 
   async userDb(): Promise<UserDb> {
     const r = await this.run(
-      `echo '--ksmbd'; [ -f "$1" ] && cut -d: -f1 -- "$1"; echo '--passwd'; getent passwd | cut -d: -f1,3,4; echo '--group'; getent group | cut -d: -f1,3,4`,
+      `echo '--ksmbd'; if [ -e "$1" ]; then cut -d: -f1 -- "$1" || echo '--ksmbderror'; fi; echo '--passwd'; getent passwd | cut -d: -f1,3,4; echo '--group'; getent group | cut -d: -f1,3,4`,
       [KSMBD_PWDDB]
     );
     const db: UserDb = { ksmbdUsers: [], unixUsers: {}, groups: {} };
+    if (r.out.split("\n").includes("--ksmbderror")) {
+      // ksmbdpwd.db est en 0600 : sans droits root, la liste serait vide et le simulateur refuserait tout le monde
+      db.ksmbdUsersError = `${KSMBD_PWDDB} illisible : ${r.err.trim() || "droits insuffisants"} — comptes ksmbd inconnus`;
+    }
     let section = "";
     for (const line of r.out.split("\n")) {
+      if (line === "--ksmbderror") continue;
       if (line.startsWith("--")) { section = line.slice(2); continue; }
       if (!line.trim()) continue;
       const parts = line.split(":");

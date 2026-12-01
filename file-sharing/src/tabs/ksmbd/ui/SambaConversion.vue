@@ -17,6 +17,8 @@ const result = ref<ConversionResult | null>(null);
 const sources = ref<{ smbConf: string; registry: string } | null>(null);
 const loading = ref(false);
 const error = ref("");
+/** registre Samba illisible : ses partages manquent à la conversion */
+const registryError = ref("");
 const actionFilter = ref<ReportAction | "all" | "problems">("problems");
 const pasted = ref("");
 const usePasted = ref(false);
@@ -32,12 +34,14 @@ function toggle(list: string[], v: string) {
 async function analyse() {
   loading.value = true;
   error.value = "";
+  registryError.value = "";
   try {
     if (usePasted.value) {
       sources.value = { smbConf: pasted.value, registry: "" };
     } else {
       const s = await props.manager.readSamba(props.smbConfPath);
       sources.value = { smbConf: s.smbConf, registry: s.registry };
+      registryError.value = s.registryError ?? "";
     }
     const doc = mergeSambaSources(sources.value.smbConf, sources.value.registry);
     if (!doc.sections.length) throw new Error("Aucune configuration Samba trouvée");
@@ -159,6 +163,7 @@ function downloadPreview() {
       <button class="btn btn-primary" :disabled="loading" @click="analyse">{{ loading ? "Analyse…" : "Analyser et convertir" }}</button>
     </div>
     <div v-if="error" class="text-danger">{{ error }}</div>
+    <div v-if="registryError" class="text-warning">Registre Samba non lu (ses partages ne sont pas convertis) : {{ registryError }}</div>
 
     <template v-if="result">
       <div v-if="result.blocking.length" class="rounded-lg border border-default p-3 text-danger">

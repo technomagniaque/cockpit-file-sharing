@@ -101,6 +101,8 @@ export function globalValue(doc: IniDocument, key: string): string {
 export interface UserDb {
   /** comptes présents dans ksmbdpwd.db (ksmbd.adduser) */
   ksmbdUsers: string[];
+  /** ksmbdpwd.db existe mais n'a pas pu être lu : ksmbdUsers est alors inconnu, pas vide */
+  ksmbdUsersError?: string;
   /** comptes Unix : nom → uid / gid primaire */
   unixUsers: Record<string, { uid: number; gid: number }>;
   /** groupes Unix : nom → gid / membres secondaires */

@@ -11,7 +11,7 @@ import SambaConversion from "./SambaConversion.vue";
 import SmbDialects from "./SmbDialects.vue";
 import { KsmbdManager, type KsmbdProbe } from "../ksmbd-manager";
 import { smbDirectSgeIssues, SMB_DIRECT_MIN_SEND_SGE } from "../rdma-sge";
-import { parseIni, serializeIni, findSection, shareNameError, type IniDocument } from "../ini";
+import { parseIni, serializeIni, findSection, shareNameError, ksmbdWriteIssues, type IniDocument } from "../ini";
 import type { UserDb } from "../permission-stack";
 import { NFSv4Manager, type NfsServerSnapshot } from "@/tabs/nfs/nfsv4-manager";
 import { configuredVersions, effectiveNfsConf } from "@/tabs/nfs/nfsv4";
@@ -88,18 +88,21 @@ async function loadNfs() {
     const sharePaths = shares.value.map((sh) => getValue(sh, "path")).filter((p): p is string => !!p);
     try {
       nfsSnap.value = await nfsManager.snapshot([...new Set([...r.exports.map((e) => e.path), ...sharePaths])]);
-    } catch {
+    } catch (e: any) {
       nfsSnap.value = null;
+      nfsExportErrors.value = [...nfsExportErrors.value, `état du serveur NFS illisible : ${e?.message ?? String(e)}`];
     }
-    for (const sh of shares.value) {
-      const path = getValue(sh, "path");
-      if (path && overlappingExports(path, r.exports, resolvePath).length) {
-        const pp = await manager.probePath(path);
-        rootDefaultAcl.value = { ...rootDefaultAcl.value, [sh.name]: pp.hasDefaultAcl };
-      }
-    }
-  } catch {
+    // une sonde par partage concerné, en parallèle (chacune lance un processus côté serveur)
+    const probed = await Promise.all(
+      shares.value
+        .map((sh) => ({ name: sh.name, path: getValue(sh, "path") }))
+        .filter((x): x is { name: string; path: string } => !!x.path && overlappingExports(x.path, r.exports, resolvePath).length > 0)
+        .map(async (x) => [x.name, (await manager.probePath(x.path)).hasDefaultAcl] as const)
+    );
+    rootDefaultAcl.value = { ...rootDefaultAcl.value, ...Object.fromEntries(probed) };
+  } catch (e: any) {
     nfsExports.value = [];
+    nfsExportErrors.value = [`exports NFS illisibles : ${e?.message ?? String(e)}`];
   }
 }
 
@@ -134,6 +137,14 @@ function toggleRaw() {
 
 async function save() {
   const text = rawMode.value ? rawText.value : currentText.value;
+  // éditeur par paramètres : refuser ce que ksmbd-tools lirait autrement qu'affiché (en texte brut,
+  // les troncatures restent visibles après relecture ; writeConf refuse dans tous les cas un fichier rejeté)
+  const issues = rawMode.value ? [] : ksmbdWriteIssues(doc.value);
+  if (issues.length) {
+    pushNotification(new Notification("ksmbd.conf non enregistré",
+      issues.map((i) => `[${i.section}]${i.key ? " " + i.key : ""} : ${i.reason}`).join("\n"), "error"));
+    return;
+  }
   busy.value = true;
   try {
     const r = await manager.writeConf(text);
@@ -160,8 +171,10 @@ async function restartKsmbd() {
       needsRestart.value = false;
       pushNotification(new Notification("ksmbd redémarré", "Les paramètres [global] sont appliqués.", "success", 6000));
     } else {
-      pushNotification(new Notification("Redémarrage impossible", r.err || r.out, "error"));
+      pushNotification(new Notification("Redémarrage impossible", r.err || r.out || `code ${r.code}`, "error"));
     }
+  } catch (e: any) {
+    pushNotification(new Notification("Redémarrage impossible", e?.message ?? String(e), "error"));
   } finally {
     busy.value = false;
   }
@@ -193,6 +206,7 @@ const envIssues = computed(() => {
   const out: string[] = [];
   if (p.smbServerBuilt === "n") out.push(`Le noyau ${p.kernel} n'a pas CONFIG_SMB_SERVER : ksmbd indisponible.`);
   if (!p.moduleAvailable && p.smbServerBuilt !== "y") out.push(`Module ksmbd introuvable pour le noyau actif ${p.kernel} (modinfo ksmbd) : vérifiez que les modules de ce noyau sont installés (/lib/modules/${p.kernel}) — paquet linux-image-* de Debian, ou paquet du noyau tiers (XanMod…), dont la configuration doit activer CONFIG_SMB_SERVER.`);
+  if (db.value.ksmbdUsersError) out.push(db.value.ksmbdUsersError);
   if (!p.toolsInstalled) out.push("ksmbd-tools absent (ksmbd.mountd introuvable : apt install ksmbd-tools).");
   if (p.sambaRunning) out.push("Samba est actif : arrêtez smb/smbd avant de démarrer ksmbd (port 445).");
   if (p.smbdirectBuilt === "n") out.push("CONFIG_SMB_SERVER_SMBDIRECT absent : pas de RDMA possible avec ce noyau.");
@@ -317,7 +331,7 @@ const envIssues = computed(() => {
             </div>
           </div>
           <div v-if="nfsExportErrors.length" class="mt-2 text-xs text-warning">
-            Exports NFS illisibles ignorés : {{ nfsExportErrors.join(" ; ") }}
+            NFS (ignoré) : {{ nfsExportErrors.join(" ; ") }}
           </div>
         </template>
         <div v-else class="text-muted text-sm">Aucun partage.</div>
