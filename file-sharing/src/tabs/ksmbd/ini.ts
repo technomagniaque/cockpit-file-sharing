@@ -172,15 +172,66 @@ function oneLine(s: string): string {
   return s.replace(/[\r\n]+/g, " ");
 }
 
+/**
+ * Samba (lib/util/params.c, Continuation()) joint la ligne suivante dès qu'une
+ * ligne se termine par « \ », même suivi d'espaces : une valeur finissant par
+ * « \ » avalerait la directive suivante (ex. « valid users », qui disparaîtrait
+ * et ouvrirait le partage à tous). Une telle valeur n'est pas représentable dans
+ * smb.conf : on retire ces « \ » finaux. ksmbd-tools n'a pas de continuation.
+ */
+function noContinuation(value: string, flavor: IniFlavor): string {
+  return flavor === "samba" ? value.replace(/[\\\s]+$/, (m) => (m.includes("\\") ? "" : m)) : value;
+}
+
 export function serializeIni(doc: IniDocument, header: string[] = []): string {
   const out: string[] = header.map((h) => `; ${oneLine(h)}`.trimEnd());
   if (out.length) out.push("");
   for (const s of doc.sections) {
+    const flavor = s.flavor ?? doc.flavor ?? "samba";
     out.push(`[${oneLine(s.name)}]`);
-    for (const e of s.entries) out.push(`\t${oneLine(e.key)} = ${oneLine(e.value)}`);
+    for (const e of s.entries) out.push(`\t${oneLine(e.key)} = ${noContinuation(oneLine(e.value), flavor)}`);
     out.push("");
   }
   return out.join("\n");
+}
+
+export interface IniWriteIssue {
+  section: string;
+  key?: string;
+  reason: string;
+}
+
+/**
+ * Ce que ksmbd-tools lirait autrement que ce qui est affiché dans l'éditeur, ou
+ * refuserait : à vérifier avant d'écrire ksmbd.conf depuis l'éditeur par
+ * paramètres. Une valeur coupée au « ; » / « # » peut changer le sens d'une
+ * directive (« path = /tank/a#b » partagerait /tank/a), un caractère de contrôle
+ * fait rejeter la ligne, un « = » ou un « [ » en tête de clé fausse la lecture,
+ * et deux sections de même nom (casse ignorée) sont fusionnées.
+ */
+export function ksmbdWriteIssues(doc: IniDocument): IniWriteIssue[] {
+  const issues: IniWriteIssue[] = [];
+  const seen = new Set<string>();
+  // eslint-disable-next-line no-control-regex
+  const ctl = /[\x00-\x08\x0a-\x1f\x7f]/;
+  for (const s of doc.sections) {
+    const low = s.name.toLowerCase();
+    if (!s.name.trim()) issues.push({ section: s.name, reason: "nom de section vide" });
+    else if (s.name.includes("]") || ctl.test(s.name)) issues.push({ section: s.name, reason: "nom de section avec « ] » ou caractère de contrôle" });
+    else if (new TextEncoder().encode(s.name).length > KSMBD_MAX_SHARE_NAME_BYTES && low !== "global")
+      issues.push({ section: s.name, reason: `nom de partage trop long (${KSMBD_MAX_SHARE_NAME_BYTES} octets au plus)` });
+    if (seen.has(low)) issues.push({ section: s.name, reason: "section en double (casse ignorée) : ksmbd-tools les fusionne" });
+    seen.add(low);
+    for (const e of s.entries) {
+      const k = e.key.trim();
+      if (!k || k.includes("=") || /^[[;#]/.test(k) || ctl.test(k) || k.includes("\t"))
+        issues.push({ section: s.name, key: e.key, reason: "clé vide ou avec « = », « [ », « ; », « # », tabulation ou caractère de contrôle" });
+      if (ctl.test(e.value)) issues.push({ section: s.name, key: e.key, reason: "caractère de contrôle dans la valeur" });
+      else if (/[;#]/.test(e.value))
+        issues.push({ section: s.name, key: e.key, reason: `« ; » ou « # » dans la valeur : ksmbd-tools la couperait en « ${e.value.slice(0, e.value.search(/[;#]/)).trim()} »` });
+    }
+  }
+  return issues;
 }
 
 export function cloneDoc(doc: IniDocument): IniDocument {
