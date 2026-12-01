@@ -69,6 +69,7 @@ Connexion en lecture seule → toute écriture refusée ; puis DACL NT (`securit
 - `max connections` en [global] plafonne **tout le serveur** (défaut 256) et n'est pas propagé ; dans un partage, défaut 128.
 - `interfaces` attend des **noms** de netdev, pas des adresses.
 - **SMB Direct exige `max_send_sge >= 6`** (`SMB_DIRECT_MAX_SEND_SGES`, contrôle de d1626940 ; le client cifs exige la même valeur) : ksmbd refuse sinon le périphérique (`smb_direct: device <dev> max_send_sge/max_recv_sge = 4/4 too small`). C'est le cas de `qedr` (QLogic FastLinQ QL41xxx) : SMB Direct y est impossible, NFS/RDMA reste possible. La sonde lit `max_sge` (`ibv_devinfo -v`, paquet ibverbs-utils) et ce message dans dmesg, et l'onglet l'affiche.
+- **Enregistrement vérifié** : un fichier que ksmbd-tools rejetterait (ligne sans `=`, clé avant toute section, caractère de contrôle) n'est jamais écrit ; depuis l'éditeur par paramètres, une valeur contenant `;` ou `#` (que ksmbd-tools couperait : `path = /tank/a#b` partagerait `/tank/a`) est refusée. Un ksmbd.conf présent mais illisible donne une erreur au lieu d'une configuration vide.
 - **`ksmbd.control --reload` ne relit que les partages** : un changement de [global] (RDMA, multicanal, interfaces, signature, protocole, durable handles…) exige `systemctl restart ksmbd` (= `ksmbd.control --shutdown` puis `ksmbd.mountd`). L'onglet le détecte et propose le redémarrage.
 
 ## Conversion Samba → ksmbd
@@ -85,8 +86,9 @@ Lit `smb.conf` et le registre (`net conf list`, utilisé par cockpit-file-sharin
 - signale l'absence de `follow symlinks` (Samba suit les liens par défaut, ksmbd non) ;
 - n'active Kerberos que pour `kerberos method` avec keytab ;
 - ignore [homes] / [printers] ; convertit `fruit:time machine` ;
+- ignore [IPC$] (géré par ksmbd) ; **écarte avec un avertissement bloquant les partages dont le nom est invalide pour ksmbd** (plus de 63 octets, `[ ] ; # = / \ : * ? " < > |`) ;
 - ajoute RDMA (`server multi channel support`, `smbd max io size`, `interfaces`, `bind interfaces only`), `durable handles`, `smb2 leases`, tailles d'E/S, signature, chiffrement, dialecte minimal ;
-- produit la liste des commandes à exécuter (comptes `ksmbd.adduser`, `force user` comme simple compte Unix, arrêt de Samba, vérifs RDMA, port 5445 pour iWARP, `systemctl restart ksmbd`).
+- produit la liste des commandes à exécuter (comptes `ksmbd.adduser`, découpés comme ksmbd-tools et échappés pour le shell, `force user` comme simple compte Unix, arrêt de Samba, vérifs RDMA, port 5445 pour iWARP, `systemctl restart ksmbd`).
 
 Le résultat est chargé dans l'éditeur ; l'écriture crée `ksmbd.conf.bak-<date>`, lance
 `ksmbd.control --reload` pour les partages et signale si un redémarrage complet est nécessaire.

@@ -12,7 +12,7 @@ export COREPACK_ENABLE_STRICT=0 YARN_NODE_LINKER=node-modules
 yarn install
 yarn workspace @45drives/houston-common-lib run build
 yarn workspace @45drives/houston-common-ui run build
-cd file-sharing && yarn vitest run         # attendu : 13 fichiers, 170 tests OK
+cd file-sharing && yarn vitest run         # attendu : 14 fichiers, 187 tests OK
 yarn build-only                            # compilation de production
 ```
 
@@ -22,7 +22,10 @@ Notes :
   `../houston-common.git` ne fonctionnait pas pour la copie `technomagniaque`).
 - `YARN_NODE_LINKER=node-modules` : `.yarnrc.yml` est ignoré par Git, et le mode PnP par défaut
   refuse la dépendance indirecte `vue` de `@vue/devtools-core`.
-- Vitest affiche 3 « Unhandled Rejection » venant de `houston-common-lib/lib/driver/nodeDriver.ts`
+- Vitest affiche 3 ou 4 « Unhandled Rejection » venant de `houston-common-lib/lib/driver/nodeDriver.ts`
   (dépôt amont) : sans effet sur les résultats.
 - `src/common/smb-safety.test.ts` exécute les vrais scripts shell de bascule et de restauration
   dans bash, avec de faux `systemctl`, `ss`, `net` et `testparm`.
+- `src/tabs/ksmbd/amelio-2026-11-30.test.ts` couvre les corrections du 2026-11-30 : validation
+  avant écriture de ksmbd.conf, erreurs de lecture signalées, continuation « \\ » de smb.conf,
+  conversion Samba → ksmbd (comptes, noms de partage), modules Samba chargés par chemin.
