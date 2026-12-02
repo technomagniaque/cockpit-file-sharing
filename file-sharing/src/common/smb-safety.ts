@@ -95,7 +95,7 @@ export const MAKE_WORKDIR_SCRIPT = String.raw`
 set -e
 umask 077
 mkdir -p -- "$1"
-chown root:root -- "$1" 2>/dev/null || true
+chown root:root -- "$1"
 chmod 0700 -- "$1"
 mktemp -d -- "$1/work.XXXXXXXXXX"
 `;
