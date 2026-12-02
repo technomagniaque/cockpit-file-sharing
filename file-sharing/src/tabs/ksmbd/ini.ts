@@ -105,7 +105,10 @@ function parseKsmbd(text: string): IniDocument {
       }
       // pas une section pour ksmbd-tools : il essaie « clé = valeur » ; sans « = », c'est une erreur
       if (!entry.includes("=")) {
-        doc.errors!.push({ line: lineNo, text: shown, reason: "section invalide (nom vide, > 63 octets, « [ », caractère de contrôle ou texte après « ] ») : ksmbd-tools rejette tout le fichier" });
+        const reason = KSMBD_NON_PRINTABLE.test(entry)
+          ? describeNonPrintable(entry)
+          : "section invalide (nom vide, > 63 octets, « [ » ou texte après « ] ») : ksmbd-tools rejette tout le fichier";
+        doc.errors!.push({ line: lineNo, text: shown, reason });
         return;
       }
     }
