@@ -12,7 +12,7 @@ export COREPACK_ENABLE_STRICT=0 YARN_NODE_LINKER=node-modules
 yarn install
 yarn workspace @45drives/houston-common-lib run build
 yarn workspace @45drives/houston-common-ui run build
-cd file-sharing && yarn vitest run         # attendu : 14 fichiers, 187 tests OK
+cd file-sharing && yarn vitest run         # attendu : 15 fichiers, 208 tests OK (exit 1 à cause de 2 « Unhandled Rejection » amont, voir notes)
 yarn build-only                            # compilation de production
 ```
 
@@ -29,3 +29,7 @@ Notes :
 - `src/tabs/ksmbd/amelio-2026-11-30.test.ts` couvre les corrections du 2026-11-30 : validation
   avant écriture de ksmbd.conf, erreurs de lecture signalées, continuation « \\ » de smb.conf,
   conversion Samba → ksmbd (comptes, noms de partage), modules Samba chargés par chemin.
+- `src/tabs/ksmbd/amelio-2026-12-01.test.ts` couvre la reprise du 2026-12-01 : lecture exacte de
+  ksmbd-tools (CRLF, sections, clés, espaces finaux), contrôles avant écriture, clés d'accès bloquantes
+  à la conversion, restauration de sauvegarde (chemins locaux, validation, retour arrière) et sonde
+  du commutateur (comptes illisibles), dont le vrai script bash avec un faux `pdbedit`.

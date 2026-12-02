@@ -63,13 +63,16 @@ Connexion en lecture seule → toute écriture refusée ; puis DACL NT (`securit
 - **La première occurrence d'une clé gagne** (Samba : la dernière) ; une valeur vide n'enregistre pas la clé.
 - **Une valeur s'arrête au premier `;` ou `#`** : `veto files = /.DS_Store/#recycle/` est lu `/.DS_Store/`.
 - Pas de continuation de ligne `\` ; une ligne sans `=`, ou un paramètre avant toute section, fait rejeter le fichier.
+- **Fin de ligne Windows** : un `\r` est un caractère non imprimable, un ksmbd.conf CRLF est rejeté en entier.
+- Une section n'est reconnue que si rien d'autre qu'un commentaire ne suit `]`, et son nom (non rogné : `[ data ]` est le partage « ␣data␣ ») ne contient ni `[` ni `]`. Une clé ne peut contenir ni `;` ni `#`.
+- **Les espaces avant un commentaire ou en fin de ligne sont gardés** : `path = /tank/a   ; principal` partage « /tank/a␣␣␣ », qui n'existe pas. L'onglet le signale pour `path`, `root directory`, `force user`, `force group` et `guest account`, et réenregistre la valeur sans ces espaces.
 - Booléens par préfixe de `yes`, `true`, `1`, `enable` ; `on` vaut **faux**.
 - `server signing` / `smb3 encryption` : `enabled`, `auto`, `mandatory`, sinon **disabled** (`required`, `yes`… → disabled sans message). Dans un partage, `smb3 encryption = disabled` signifie seulement « non exigé ».
 - `map to guest = bad password` est désactivé dans le code.
 - `max connections` en [global] plafonne **tout le serveur** (défaut 256) et n'est pas propagé ; dans un partage, défaut 128.
 - `interfaces` attend des **noms** de netdev, pas des adresses.
 - **SMB Direct exige `max_send_sge >= 6`** (`SMB_DIRECT_MAX_SEND_SGES`, contrôle de d1626940 ; le client cifs exige la même valeur) : ksmbd refuse sinon le périphérique (`smb_direct: device <dev> max_send_sge/max_recv_sge = 4/4 too small`). C'est le cas de `qedr` (QLogic FastLinQ QL41xxx) : SMB Direct y est impossible, NFS/RDMA reste possible. La sonde lit `max_sge` (`ibv_devinfo -v`, paquet ibverbs-utils) et ce message dans dmesg, et l'onglet l'affiche.
-- **Enregistrement vérifié** : un fichier que ksmbd-tools rejetterait (ligne sans `=`, clé avant toute section, caractère de contrôle) n'est jamais écrit ; depuis l'éditeur par paramètres, une valeur contenant `;` ou `#` (que ksmbd-tools couperait : `path = /tank/a#b` partagerait `/tank/a`) est refusée. Un ksmbd.conf présent mais illisible donne une erreur au lieu d'une configuration vide.
+- **Enregistrement vérifié** : un fichier que ksmbd-tools rejetterait (ligne sans `=`, clé avant toute section, caractère de contrôle) n'est jamais écrit ; depuis l'éditeur par paramètres, une valeur contenant `;` ou `#` (que ksmbd-tools couperait : `path = /tank/a#b` partagerait `/tank/a`), un partage sans `path` et un espace final dans un chemin ou un compte sont refusés. Un ksmbd.conf présent mais illisible donne une erreur au lieu d'une configuration vide.
 - **`ksmbd.control --reload` ne relit que les partages** : un changement de [global] (RDMA, multicanal, interfaces, signature, protocole, durable handles…) exige `systemctl restart ksmbd` (= `ksmbd.control --shutdown` puis `ksmbd.mountd`). L'onglet le détecte et propose le redémarrage.
 
 ## Conversion Samba → ksmbd
@@ -77,7 +80,7 @@ Connexion en lecture seule → toute écriture refusée ; puis DACL NT (`securit
 Lit `smb.conf` et le registre (`net conf list`, utilisé par cockpit-file-sharing), puis :
 
 - normalise clés et valeurs (signature / chiffrement : `yes`, `auto`, `desired`… → `auto` ; `required`, `force`… → `mandatory`) ;
-- signale chaque paramètre abandonné (security ADS, passdb, shadow_copy2, recycle, full_audit, catia, inherit permissions, %U, valeurs contenant `;` ou `#`…) ;
+- signale chaque paramètre abandonné (security ADS, passdb, shadow_copy2, recycle, full_audit, catia, inherit permissions, %U, valeurs contenant `;` ou `#`…) ; une valeur contenant `;` ou `#` sur `path`, `valid users`, `invalid users`, `read list`, `hosts allow` ou `hosts deny` est **bloquante** (le partage serait plus ouvert, ou sans dossier) ;
 - **abandonne `hosts allow`, `hosts deny` et `admin users` avec un avertissement bloquant** (la restriction d'accès disparaît) ;
 - avertit quand `read list` / `write list` contiennent des entrées absentes de `valid users` (elles y échapperaient) et, par défaut, les retire ; signale les entrées présentes dans les deux listes ;
 - retire les entrées entre guillemets contenant un espace (`"@Domain Users"`), non exprimables ;
